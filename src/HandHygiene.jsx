@@ -6,8 +6,9 @@ import { T, cardStyle, Icon, metaLabel, metaField, btnPrimary, btnOutline, BRAND
 import {
   HH_FORMS, HH_FACTORS, HH_JOB_TITLES, HH_VISIT_TYPES, HH_EQUIPMENT,
   deriveHH, suggestFactors, suggestOtherText, clinicianFor, hhItemKeys,
-  fetchHandHygiene, flattenObservations, isObservationComplete, exportHandHygieneXlsx,
+  fetchHandHygiene, flattenObservations, isObservationComplete, exportHandHygieneXlsx, summarizeHandHygiene,
 } from "./handHygiene";
+import { downloadHandHygienePdf } from "./handHygienePdf";
 
 const RESULT = {
   Y:  { label: "Practiced per policy", bg: T.successBg, fg: T.success, border: T.successBorder },
@@ -257,10 +258,24 @@ export function HandHygieneTracker({ locations, onSyncMine, specialistName }) {
   rows.forEach(r => { counts[r.status]++; });
   const factorCounts = HH_FACTORS.map(f => [f, scopedObs.filter(o => o.hh === "N" && (o.factors || []).includes(f.id)).length]).filter(([, n]) => n).sort((a, b) => b[1] - a[1]);
 
+  const scopeTitle = [region && `Region ${region.replace(/^R/, "")}`, hco && `HCO ${hco}`, am].filter(Boolean).join(" · ") || "All Locations";
   function doExport() {
-    const title = [region && `Region ${region.replace(/^R/, "")}`, hco && `HCO ${hco}`, am].filter(Boolean).join(" ") || "All Locations";
-    exportHandHygieneXlsx({ locations: scoped, observations: scopedObs, title });
+    exportHandHygieneXlsx({ locations: scoped, observations: scopedObs, title: scopeTitle.replace(/ · /g, " ") });
   }
+  const [pdfBusy, setPdfBusy] = useState(false);
+  async function doPdf() {
+    setPdfBusy(true);
+    try { await downloadHandHygienePdf({ locations: scoped, observations: scopedObs, scopeLabel: scopeTitle, preparedBy: specialistName }); }
+    catch (e) { alert(`Couldn't build the PDF: ${e?.message || e}`); }
+    finally { setPdfBusy(false); }
+  }
+
+  // Region view: every region side by side, honoring the HCO / area manager
+  // filters but not the region filter (it's how you pick one).
+  const regionSummary = useMemo(() => {
+    const locs = locations.filter(l => (!hco || String(l.hco || "") === hco) && (!am || l.areaManager === am));
+    return summarizeHandHygiene(locs, allObs).byRegion.filter(r => r.key !== "—");
+  }, [locations, allObs, hco, am]);
 
   const sel = { fontSize: 13, padding: "7px 9px", border: `1.5px solid ${T.gray300}`, borderRadius: T.radius, fontFamily: "inherit", color: T.ink, background: T.white };
   const tile = (label, value, color, onClick, active) => (
@@ -281,8 +296,11 @@ export function HandHygieneTracker({ locations, onSyncMine, specialistName }) {
         </div>
         <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
           <button type="button" onClick={syncMine} disabled={syncing} style={btnOutline}>{syncing ? "Syncing…" : "Sync my saved visits"}</button>
-          <button type="button" onClick={doExport} disabled={!docs} style={{ ...btnPrimary, display: "flex", alignItems: "center", gap: 6 }}>
+          <button type="button" onClick={doExport} disabled={!docs} style={{ ...btnOutline, display: "flex", alignItems: "center", gap: 6 }}>
             <Icon name="file-spreadsheet" size={15} /> Export corporate sheet
+          </button>
+          <button type="button" onClick={doPdf} disabled={!docs || pdfBusy} style={{ ...btnPrimary, display: "flex", alignItems: "center", gap: 6 }}>
+            <Icon name="file-text" size={15} /> {pdfBusy ? "Building PDF…" : "Export PDF report"}
           </button>
         </div>
       </div>
@@ -312,6 +330,32 @@ export function HandHygieneTracker({ locations, onSyncMine, specialistName }) {
         {tile("Missing fields", counts.partial, T.warning, () => setStatus(status === "partial" ? "" : "partial"), status === "partial")}
         {tile("No data", counts.none, T.error, () => setStatus(status === "none" ? "" : "none"), status === "none")}
       </div>
+      {regionSummary.length > 1 && (
+        <div style={{ ...cardStyle(), padding: "14px 16px", marginBottom: 16 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", flexWrap: "wrap", gap: 8, marginBottom: 10 }}>
+            <div style={{ fontSize: 12, fontWeight: 700, letterSpacing: "0.08em", color: T.tealDeep }}>COMPLIANCE BY REGION</div>
+            <div style={{ fontSize: 11.5, color: T.gray600 }}>Bar = % practiced per policy · dashed line = 90% · click a region to filter</div>
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            {regionSummary.map(r => {
+              const active = region === r.key;
+              const color = r.pct === null ? T.gray300 : r.pct >= 90 ? T.success : r.pct >= 70 ? T.warning : T.error;
+              return (
+                <button key={r.key} type="button" aria-pressed={active} onClick={() => { setRegion(active ? "" : r.key); setHco(""); setAm(""); }}
+                  style={{ display: "grid", gridTemplateColumns: "46px minmax(120px, 1fr) 130px 120px", alignItems: "center", gap: 10, padding: "4px 6px", border: "none", borderRadius: T.radius, background: active ? T.blue50 : "transparent", cursor: "pointer", fontFamily: "inherit", textAlign: "left" }}>
+                  <span style={{ fontWeight: 800, color: T.ink, fontSize: 14 }}>{r.key}</span>
+                  <span style={{ position: "relative", height: 16, background: T.gray100, borderRadius: 4, overflow: "hidden" }}>
+                    <span style={{ position: "absolute", left: 0, top: 0, bottom: 0, width: `${r.pct || 0}%`, background: color, borderRadius: 4 }} />
+                    <span aria-hidden="true" style={{ position: "absolute", left: "90%", top: -2, bottom: -2, borderLeft: `2px dashed ${T.ink}` }} />
+                  </span>
+                  <span style={{ fontSize: 13, fontWeight: 700, color: T.ink }}>{r.pct === null ? "No observations" : `${r.pct}%`} <span style={{ fontWeight: 400, color: T.gray600 }}>({r.yes}/{r.yes + r.no})</span></span>
+                  <span style={{ fontSize: 12.5, color: r.noData ? T.error : T.success }}>{r.withData}/{r.locations} locations</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
       {factorCounts.length > 0 && (
         <div style={{ fontSize: 12.5, color: T.gray700, marginBottom: 14 }}>
           <strong>Top contributing factors:</strong> {factorCounts.slice(0, 4).map(([f, n]) => `${f.label} (${n})`).join(" · ")}

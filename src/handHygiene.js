@@ -68,6 +68,17 @@ export function emptyHandHygiene() {
 const isHandGelItem   = text => /hand gel/i.test(text) && !/on the vehicle/i.test(text);
 const isVehicleSupply = text => /hand gel/i.test(text) &&  /on the vehicle/i.test(text);
 
+// Which hand hygiene moment a hand gel item is, by its wording — so a
+// non-compliant observation records WHERE it was missed.
+export const HH_MOMENTS = [
+  { id: "start",   label: "Before entering the home / start of visit", re: /prior to entering|start of/i },
+  { id: "between", label: "Between clean and dirty / after handling the mask", re: /between|after handling/i },
+  { id: "end",     label: "End of visit", re: /completion|end of visit/i },
+];
+export function momentOf(text) {
+  return HH_MOMENTS.find(m => m.re.test(text || ""))?.id || "other";
+}
+
 export function hhItemKeys(sections, formId) {
   const si = sections.findIndex(s => s.id === formId);
   if (si < 0) return { si, gel: [], vehicle: [], credentials: null };
@@ -148,6 +159,9 @@ export function observationsFromVisit(visit, sections, rosterByLawson) {
     const derived = deriveHH(sections, formId, states);
     const hh = card.hhOverride || derived;
     const { gel } = hhItemKeys(sections, formId);
+    const si = sections.findIndex(s => s.id === formId);
+    const missed = [...new Set(gel.filter(k => states[k] === "no")
+      .map(k => momentOf(sections[si].items[Number(k.split("-")[1])]?.text)))];
     // An unset job title falls back to what the form implies: PST forms are a
     // PST, the Vent form an RT, and a PAP Setup signed with credentials an RT.
     const clinician = clinicianFor(card.jobTitle, sections, formId, states);
@@ -164,6 +178,7 @@ export function observationsFromVisit(visit, sections, rosterByLawson) {
       equipment: card.equipment || "",
       hh,
       hhSource: card.hhOverride ? "override" : "checklist",
+      missed,
       factors: hh === "N" ? (Array.isArray(card.factors) ? card.factors : []) : [],
       otherFactor: hh === "N" ? (card.otherFactor || "") : "",
       education: card.education || "",
@@ -286,4 +301,47 @@ export function exportHandHygieneXlsx({ locations, observations, title, includeR
   const stamp = new Date().toISOString().slice(0, 10);
   const safe = String(title || "All").replace(/[^A-Za-z0-9]+/g, "_");
   XLSX.writeFile(wb, `Hand_Hygiene_Data_${safe}_${stamp}.xlsx`);
+}
+
+// ─── SUMMARY ────────────────────────────────────────────────────────────────
+// One set of numbers for the tracker, the region view and the PDF, so they
+// can never disagree.
+const pctOf = (y, n) => (y + n ? Math.round((y / (y + n)) * 1000) / 10 : null);
+export function summarizeHandHygiene(locations, observations) {
+  const byLawson = new Map();
+  observations.forEach(o => { const k = String(o.lawson); if (!byLawson.has(k)) byLawson.set(k, []); byLawson.get(k).push(o); });
+  const inScope = observations.filter(o => locations.some(l => String(l.lawson) === String(o.lawson)));
+  const yes = inScope.filter(o => o.hh === "Y").length;
+  const no = inScope.filter(o => o.hh === "N").length;
+  const nonCompliant = inScope.filter(o => o.hh === "N");
+  const group = keyOf => {
+    const m = new Map();
+    locations.forEach(l => {
+      const k = keyOf(l);
+      if (!m.has(k)) m.set(k, { key: k, locations: 0, withData: 0, yes: 0, no: 0, obs: 0 });
+      const g = m.get(k), obs = byLawson.get(String(l.lawson)) || [];
+      g.locations++; if (obs.length) g.withData++;
+      g.obs += obs.length; g.yes += obs.filter(o => o.hh === "Y").length; g.no += obs.filter(o => o.hh === "N").length;
+    });
+    return [...m.values()].map(g => ({ ...g, noData: g.locations - g.withData, pct: pctOf(g.yes, g.no), coverage: g.locations ? Math.round((g.withData / g.locations) * 100) : 0 }))
+      .sort((a, b) => String(a.key).localeCompare(String(b.key)));
+  };
+  const dates = inScope.map(o => o.isoDate).filter(Boolean).sort();
+  return {
+    locations: locations.length,
+    withData: locations.filter(l => (byLawson.get(String(l.lawson)) || []).length).length,
+    obs: inScope.length, yes, no, pct: pctOf(yes, no),
+    firstDate: dates[0] || "", lastDate: dates[dates.length - 1] || "",
+    moments: HH_MOMENTS.map(m => ({ ...m, count: nonCompliant.filter(o => (o.missed || []).includes(m.id)).length })),
+    factors: [...HH_FACTORS.map(f => ({ ...f, count: nonCompliant.filter(o => (o.factors || []).includes(f.id)).length })),
+      { id: "none", label: "Not recorded yet", count: nonCompliant.filter(o => !(o.factors || []).length).length }],
+    byForm: Object.entries(HH_FORMS).map(([id, f]) => {
+      const os = inScope.filter(o => o.formId === id);
+      const y = os.filter(o => o.hh === "Y").length, n = os.filter(o => o.hh === "N").length;
+      return { id, label: f.short, obs: os.length, yes: y, no: n, pct: pctOf(y, n) };
+    }).filter(f => f.obs),
+    byRegion: group(l => l.region || "—"),
+    byArea: group(l => `${l.region || "—"} · ${l.areaCode || "—"} · ${l.areaManager || "Unassigned"}`),
+    educationRecorded: inScope.filter(o => o.education).length,
+  };
 }

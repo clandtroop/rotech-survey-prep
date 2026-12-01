@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import * as XLSX from "xlsx";
 import QRCode from "qrcode";
 import { useRegisterSW } from "virtual:pwa-register/react";
@@ -11,6 +11,8 @@ import { T, cardStyle, Icon, metaLabel, metaField, btnPrimary, btnOutline, BRAND
 import { TREND_KEY, TRENDS_COLLECTION, loadTrendData } from "./trendData";
 import TrendDashboard from "./TrendDashboard";
 import ReadinessDashboard from "./ReadinessDashboard";
+import { HandHygieneCard, HandHygieneTracker } from "./HandHygiene";
+import { emptyHandHygiene, writeHandHygiene, deleteHandHygiene } from "./handHygiene";
 import TeamPlanner from "./TeamPlanner";
 import SiteCircuit from "./SiteCircuit";
 import Emails from "./Emails";
@@ -506,7 +508,7 @@ const VISIT_ANSWER_MAPS = [
 ];
 // Maps of tab id -> a small object (or, for tabComments, a string), so they need
 // one more level of merging than the flat answer maps above.
-const VISIT_NESTED_MAPS = ["tabComments", "tabPatientInfo"];
+const VISIT_NESTED_MAPS = ["tabComments", "tabPatientInfo", "handHygiene"];
 // Structure parsed out of an uploaded workbook. These describe the *shape* of a
 // section rather than answers, so merging them entry-by-entry would splice two
 // different uploads together; take one side whole.
@@ -2232,10 +2234,11 @@ const TAB = {
   followUp: SECTIONS.length + 5,
   roster:   SECTIONS.length + 6,
   readiness: SECTIONS.length + 7,
+  handHygiene: SECTIONS.length + 8,
 };
 // Reference tabs are read-only lookups rather than part of the visit's
 // checklist — "Checklist" in the header nav bounces off these back to tab 0.
-const REFERENCE_TABS = [TAB.policy, TAB.trends, TAB.followUp, TAB.roster, TAB.readiness];
+const REFERENCE_TABS = [TAB.policy, TAB.trends, TAB.followUp, TAB.roster, TAB.readiness, TAB.handHygiene];
 
 // Per-patient forms, as opposed to the location's own binders — they group
 // separately in the binder picker and carry Global ID / Current RX.
@@ -2902,7 +2905,7 @@ function LocationRoster({ locations, onReload }) {
   const sorted = [...filtered].sort((a, b) => (a.region + a.areaCode + a.city).localeCompare(b.region + b.areaCode + b.city));
 
   function startEdit(loc) { setEditingLawson(loc.lawson); setDraft({ ...loc }); }
-  function startNew() { setEditingLawson("new"); setDraft({ lawson: "", name: "", city: "", state: "", region: "", areaCode: "", areaManager: "" }); }
+  function startNew() { setEditingLawson("new"); setDraft({ lawson: "", name: "", city: "", state: "", region: "", areaCode: "", areaManager: "", hco: "" }); }
   function cancelEdit() { setEditingLawson(null); setDraft(null); }
 
   async function saveEdit() {
@@ -2948,7 +2951,7 @@ function LocationRoster({ locations, onReload }) {
   }
 
   const inputStyle = { fontSize: 12, padding: "5px 8px", border: `1px solid ${T.gray200}`, borderRadius: 5, color: T.ink, background: "#fff", width: "100%", boxSizing: "border-box" };
-  const fields = [["lawson", "Lawson #"], ["name", "Name"], ["city", "City"], ["state", "State"], ["region", "Region"], ["areaCode", "Area Code"], ["areaManager", "Area Manager"]];
+  const fields = [["lawson", "Lawson #"], ["name", "Name"], ["city", "City"], ["state", "State"], ["region", "Region"], ["areaCode", "Area Code"], ["areaManager", "Area Manager"], ["hco", "HCO #"]];
 
   return (
     <div style={{ padding: "16px 24px" }}>
@@ -3676,6 +3679,25 @@ function SurveyPrepApp() {
     }).catch(() => {});
   }, []);
   useEffect(() => { reloadLocations(); }, [reloadLocations]);
+  const rosterByLawson = useMemo(() => new Map(locations.map(l => [String(l.lawson), l])), [locations]);
+
+  // "Sync my saved visits" on the Hand Hygiene tab: (re)writes the hand
+  // hygiene rows for every visit this specialist has in the cloud, so visits
+  // saved before the feature existed show up in the company tracker.
+  async function syncMyHandHygiene() {
+    const uid = auth.currentUser?.uid;
+    if (!uid) throw new Error("Not signed in.");
+    const snap = await getDocs(visitsQueryFor(uid));
+    const visits = new Map(snap.docs.map(d => [d.id, d.data()]));
+    loadVisits().forEach(v => { if (v?.id && !visits.has(v.id)) visits.set(v.id, v); });
+    let n = 0;
+    for (const v of visits.values()) {
+      if (!v?.id || !v.meta?.lawson) continue;
+      await writeHandHygiene(v, SECTIONS, rosterByLawson);
+      n++;
+    }
+    return n;
+  }
 
   // Policy Revision Dates — starts from the code-level seed (POLICY_DATES_SEED)
   // so badges/the reference tab never look empty, then gets replaced by
@@ -3967,6 +3989,9 @@ function SurveyPrepApp() {
   // Patient info (Global ID + Current RX) per PST/PAP/Vent tab
   const [tabPatientInfo, setTabPatientInfo] = useState(() => draft?.tabPatientInfo ?? { pstSetup: { globalId: "", currentRx: "" }, pstMaintenance: { globalId: "", currentRx: "" }, clinician: { globalId: "", currentRx: "" }, vent: { globalId: "", currentRx: "" } });
   const setTabPatient = (id, field, val) => setTabPatientInfo(prev => ({ ...prev, [id]: { ...prev[id], [field]: val } }));
+  // Hand hygiene observation card per patient visit tab (see HandHygiene.jsx).
+  const [handHygiene, setHandHygiene] = useState(() => draft?.handHygiene ?? emptyHandHygiene());
+  const setHandHygieneCard = (id, card) => setHandHygiene(prev => ({ ...prev, [id]: card }));
   // Additional comments shown at bottom of report
   const [additionalComments, setAdditionalComments] = useState(() => draft?.additionalComments ?? "");
   // After Visit Email picks, rewordings and paragraph edits (see
@@ -3999,7 +4024,7 @@ function SurveyPrepApp() {
       op541tSections, op541tStates, op541tComments, op541tFileName,
       personnelSlots, personnelItems, personnelAnswers, personnelDates, personnelComments, personnelSheetNames,
       jc427Slots, jc427Items, jc427Answers, jc427Dates, jc427Comments, jc427SheetNames, jc427Meta,
-      tabComments, tabPatientInfo, additionalComments, afterVisitEmail, currentVisitId,
+      tabComments, tabPatientInfo, handHygiene, additionalComments, afterVisitEmail, currentVisitId,
       expiredFormStatus,
     });
     setSavedAt(new Date().toISOString());
@@ -4008,7 +4033,7 @@ function SurveyPrepApp() {
       op541tSections, op541tStates, op541tComments, op541tFileName,
       personnelSlots, personnelItems, personnelAnswers, personnelDates, personnelComments, personnelSheetNames,
       jc427Slots, jc427Items, jc427Answers, jc427Dates, jc427Comments, jc427SheetNames, jc427Meta,
-      tabComments, tabPatientInfo, additionalComments, afterVisitEmail, currentVisitId,
+      tabComments, tabPatientInfo, handHygiene, additionalComments, afterVisitEmail, currentVisitId,
       expiredFormStatus]);
 
   function getSectionStats(si) {
@@ -4630,6 +4655,7 @@ function SurveyPrepApp() {
     setActiveTab(0); setView("form"); setReportLines([]); setHasDraft(false); setSavedAt(null);
     setCurrentVisitId(null); setVisitFinalized(false); setChecklistLink("");
     setTabPatientInfo({ pstSetup: { globalId: "", currentRx: "" }, pstMaintenance: { globalId: "", currentRx: "" }, clinician: { globalId: "", currentRx: "" }, vent: { globalId: "", currentRx: "" } });
+    setHandHygiene(emptyHandHygiene());
     setAdditionalComments("");
     setAfterVisitEmail(null);
     setExpiredFormStatus({});
@@ -4649,7 +4675,7 @@ function SurveyPrepApp() {
       op541tSections, op541tStates, op541tComments, op541tFileName,
       personnelSlots, personnelItems, personnelAnswers, personnelDates, personnelComments, personnelSheetNames,
       jc427Slots, jc427Items, jc427Answers, jc427Dates, jc427Comments, jc427SheetNames, jc427Meta,
-      tabComments, tabPatientInfo, additionalComments, afterVisitEmail,
+      tabComments, tabPatientInfo, handHygiene, additionalComments, afterVisitEmail,
       expiredFormStatus,
     };
   }
@@ -4668,6 +4694,9 @@ function SurveyPrepApp() {
     try {
       await saveVisitToFirestore(visit);
       setVisitSaveError(null);
+      // Company-wide hand hygiene rows. Best-effort: the visit itself is saved
+      // either way, and the next save or "Sync my saved visits" catches up.
+      writeHandHygiene(visit, SECTIONS, rosterByLawson).catch(err => console.warn("Hand hygiene sync failed", err));
       alert(`Visit saved: ${visit.label}`);
     } catch (err) {
       // Keep the error. Discarding it here is what made this failure
@@ -4694,7 +4723,7 @@ function SurveyPrepApp() {
   useEffect(() => {
     // Refreshed after every render so the interval below never closes over a
     // stale payload builder or visit id.
-    autosaveRef.current = { currentVisitId, location: meta.location, buildVisitPayload };
+    autosaveRef.current = { currentVisitId, location: meta.location, buildVisitPayload, rosterByLawson };
   });
   useEffect(() => {
     const t = setInterval(() => {
@@ -4709,7 +4738,7 @@ function SurveyPrepApp() {
       setCurrentVisitId(id);
       setVisitSize({ bytes: measureBytes(visit), fields: largestFields(visit) });
       saveVisitToFirestore(visit)
-        .then(() => setVisitSaveError(null))
+        .then(() => { setVisitSaveError(null); writeHandHygiene(visit, SECTIONS, snap.rosterByLawson).catch(() => {}); })
         .catch(err => {
           console.error("Background cloud save failed", err);
           setVisitSaveError(describeSaveError(err));
@@ -4726,6 +4755,7 @@ function SurveyPrepApp() {
     if (!window.confirm("Mark this visit as finalized? This will record it in your trend data.\n\nYou can re-finalize after making changes to update the trend entry.")) return;
     try {
       await writeTrendData(currentVisitId, meta, locations, SECTIONS, states, comments, op541Sections, op541States, op541Comments, op541tSections, op541tStates, op541tComments, tabComments, personnelSlots, personnelItems, personnelAnswers, personnelComments, jc427Slots, jc427Items, jc427Answers, jc427Dates, jc427Comments);
+      await writeHandHygiene(buildVisitPayload(currentVisitId), SECTIONS, rosterByLawson).catch(err => console.warn("Hand hygiene sync failed", err));
       setVisitFinalized(true);
       alert("Visit finalized and recorded in trend data.");
     } catch {
@@ -4805,6 +4835,7 @@ function SurveyPrepApp() {
     setJc427Comments(migrateJC427Comments(visit.jc427Comments ?? {}, visit.jc427Slots ?? [], visit.jc427Items ?? jc427Items, visit.jc427Answers ?? {}, visit.jc427Dates ?? {}));
     setTabComments(visit.tabComments ?? { pstSetup: "", pstMaintenance: "", clinician: "", vent: "" });
     setTabPatientInfo(visit.tabPatientInfo ?? { pstSetup: { globalId: "", currentRx: "" }, pstMaintenance: { globalId: "", currentRx: "" }, clinician: { globalId: "", currentRx: "" }, vent: { globalId: "", currentRx: "" } });
+    setHandHygiene(visit.handHygiene ?? emptyHandHygiene());
     setAdditionalComments(visit.additionalComments ?? "");
     setAfterVisitEmail(visit.afterVisitEmail ?? null);
     setExpiredFormStatus(visit.expiredFormStatus ?? {});
@@ -4821,6 +4852,7 @@ function SurveyPrepApp() {
     deleteTrendVisit(id);
     setSavedVisits(loadVisits());
     deleteVisitFromFirestore(id).catch(() => {}); // best-effort — it's already gone locally either way
+    deleteHandHygiene(id).catch(() => {});
   }
 
   // Builds the Survey Prep Report from the visit as it stands. The report's
@@ -5168,7 +5200,8 @@ function SurveyPrepApp() {
   const isFollowUpTab = activeTab === TAB.followUp;
   const isRosterTab   = activeTab === TAB.roster;
   const isReadinessTab = activeTab === TAB.readiness;
-  const isExtraTab = isOp541Tab || isOp541tTab || isJc427Tab || isPolicyTab || isTrendsTab || isFollowUpTab || isRosterTab;
+  const isHandHygieneTab = activeTab === TAB.handHygiene;
+  const isExtraTab = isOp541Tab || isOp541tTab || isJc427Tab || isPolicyTab || isTrendsTab || isFollowUpTab || isRosterTab || isHandHygieneTab;
   const sec = isExtraTab ? null : SECTIONS[activeTab];
   const op541Stats  = getOp541Stats();
   const op541tStats = getOp541tStats();
@@ -5418,6 +5451,7 @@ function SurveyPrepApp() {
     { idx: TAB.followUp, label: "Follow-Ups",       progress: null, badges: [], group: "Reference" },
     { idx: TAB.roster,   label: "Location Roster",  progress: null, badges: [], group: "Reference" },
     { idx: TAB.readiness, label: "Location Readiness", progress: null, badges: [], group: "Reference" },
+    { idx: TAB.handHygiene, label: "Hand Hygiene", progress: null, badges: [], group: "Reference" },
   ];
 
   const tabQuery = tabSearch.trim().toLowerCase();
@@ -5667,6 +5701,7 @@ function SurveyPrepApp() {
               { accent: T.blue400, titleColor: T.blue600,  icon: "list-checks",    title: "Follow-Ups",           desc: "Company-wide progress on open follow-up checklists by location",                    stat: "Open items by location",                                               cta: "View Follow-Ups",     onClick: () => goTab(TAB.followUp) },
               { accent: T.gray600, titleColor: T.ink,      icon: "map-pin",        title: "Location Roster",      desc: "Reference lookup of locations, Lawson #s, and area managers",                       stat: `${locations.length} locations on file`,                                cta: "View Roster",         onClick: () => goTab(TAB.roster) },
               { accent: T.blue600, titleColor: T.blue600,  icon: "bar-chart",      title: "Location Readiness",   desc: "Live OP 541 / OP 512 / JC 427 semiannual status per location, with PDF export",     stat: "From the Location Readiness Platform",                                 cta: "View Readiness",      onClick: () => goTab(TAB.readiness) },
+              { accent: T.teal,    titleColor: T.tealDeep, icon: "droplet",        title: "Hand Hygiene",         desc: "Company-wide hand hygiene observations by location, gaps to follow up, and the corporate data sheet", stat: "Every location needs one per survey", cta: "View Hand Hygiene",  onClick: () => goTab(TAB.handHygiene) },
               { accent: T.tealDeep, titleColor: T.tealDeep, icon: "calendar",      title: "Team Planner",         desc: "Recurring duties, team whereabouts, PTO and visit planning",                        stat: "Replaces the Team Planner spreadsheet",                                cta: "Open Team Planner",   onClick: goPlanner },
               { accent: T.blue700, titleColor: T.blue700,  icon: "mail",           title: "Site Circuit",         desc: "Email leadership one consolidated schedule of the month's virtual and onsite visits", stat: "Built from Team Planner site visits",                                  cta: "Open Site Circuit",   onClick: goCircuit },
               // Mismatches are the highest-signal thing in the app, so this card
@@ -6079,6 +6114,12 @@ function SurveyPrepApp() {
                   </div>
                 );
               })}
+
+              {/* Hand hygiene observation for PST, PAP Setup, Vent */}
+              {PATIENT_FORM_IDS.includes(sec.id) && (
+                <HandHygieneCard formId={sec.id} sections={SECTIONS} states={states} comments={comments}
+                  card={handHygiene[sec.id] || {}} onChange={card => setHandHygieneCard(sec.id, card)} />
+              )}
 
               {/* Tab-level comments for PST, PAP Setup, Vent */}
               {["pstSetup", "pstMaintenance", "clinician", "vent"].includes(sec.id) && (
@@ -6551,6 +6592,7 @@ function SurveyPrepApp() {
           {isRosterTab && <LocationRoster locations={locations} onReload={reloadLocations} />}
 
           {isReadinessTab && <ReadinessDashboard />}
+          {isHandHygieneTab && <HandHygieneTracker locations={locations} onSyncMine={syncMyHandHygiene} specialistName={meta.specialist || auth.currentUser?.displayName || ""} />}
         </div>
       )}
 

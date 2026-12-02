@@ -19,8 +19,8 @@ import Emails from "./Emails";
 import { BINDERS as AFTER_VISIT_BINDERS } from "./AfterVisitEmail";
 import JC427Report, { downloadJC427ReportHtml } from "./JC427Report";
 import {
-  JC427_CATEGORY_ORDER, getJC427ExpirationStatus, jc427FindingSuffix, excelSerialFromUsDate,
-  jc427Key, jc427SlotId, jc427Comment, migrateJC427Comments, employeeLabel, jc427DateInfo,
+  JC427_CATEGORY_ORDER, getJC427ItemStatus, isJC427DateFinding, jc427FindingSuffix, excelSerialFromUsDate,
+  jc427Key, jc427SlotId, jc427Comment, migrateJC427Comments, employeeLabel, jc427ItemDateInfo,
 } from "./jc427";
 
 // What the assessment module is called in the nav, on its dashboard card, and
@@ -771,8 +771,8 @@ function buildChecklistItems(visit) {
           items.push({ id: `i${n++}`, category: "Personnel Records (JC 427)", subheader, text: item.text, comment, done: false });
         }
       } else {
-        const status = getJC427ExpirationStatus(jc427Dates[key], item.id);
-        if (status === "red" || status === "yellow") {
+        const status = getJC427ItemStatus(item.id, slot, jc427Dates);
+        if (isJC427DateFinding(status)) {
           items.push({ id: `i${n++}`, category: "Personnel Records (JC 427)", subheader, text: `${item.text} — ${jc427FindingSuffix(status)}`, comment, done: false });
         }
       }
@@ -863,8 +863,8 @@ function buildAfterVisitFindings(visit) {
       if (item.answerType === "yn") {
         if (jc427Answers[key] === "no") out.push({ ...base, text: item.text });
       } else {
-        const status = getJC427ExpirationStatus(jc427Dates[key], item.id);
-        if (status === "red" || status === "yellow")
+        const status = getJC427ItemStatus(item.id, slot, jc427Dates);
+        if (isJC427DateFinding(status))
           out.push({ ...base, text: `${item.text} — ${jc427FindingSuffix(status)}` });
       }
     });
@@ -1684,8 +1684,8 @@ async function writeTrendData(visitId, meta, locations, sections, states, commen
             records.push({ ...base, section: `JC 427 — Personnel Records (${who})`, formRef: "JC 427 Personnel Records", itemText: item.text, comment, visitType: "jc427" });
           }
         } else {
-          const status = getJC427ExpirationStatus(jc427Dates[key], item.id);
-          if (status === "red" || status === "yellow") {
+          const status = getJC427ItemStatus(item.id, slot, jc427Dates);
+          if (isJC427DateFinding(status)) {
             records.push({ ...base, section: `JC 427 — Personnel Records (${who})`, formRef: "JC 427 Personnel Records", itemText: `${item.text} — ${jc427FindingSuffix(status)}`, comment, visitType: "jc427" });
           }
         }
@@ -1736,6 +1736,12 @@ async function deleteTrendVisit(visitId) {
 // real spreadsheet's own row text ("date only; blank if NA") and, for the
 // N95 item, that same app's own instructions text (which contradicts its own
 // form code on this one item).
+//
+// The 2026.08.25 revision of the form added three rows, which JC427Form.jsx
+// doesn't have yet: OK 700 (Y/N), the N95 exemption approval date (a date
+// field on the sheet) and Intrapulmonary Percussive Ventilation (IPV). The
+// corporate file only had IPV on its first page; Rotech confirmed it belongs
+// on every page, so the bundled template has it on Additional Pages 2–4 too.
 const JC427_TEMPLATE_PATH = "/rotech-survey-prep/JC427_Template.xlsx";
 const JC427_PERSONNEL_SECTIONS = [
   { category: "Onboarding Documents", sheetBanner: "personnel record", items: [
@@ -1748,6 +1754,7 @@ const JC427_PERSONNEL_SECTIONS = [
   ]},
   { category: "Training", sheetBanner: "training", items: [
     { id: "mandatory_annual", text: "Mandatory Annual In-Services (SE 800)" },
+    { id: "ok700_bop", text: "OK 700 Employee Annual BOP Requirement", note: "Only for locations servicing patients in Oklahoma" },
     { id: "storage_distribution", text: "Storage and Distribution Training (FDA 019)", answerType: "date", note: "Date only — initial & every 3 years" },
     { id: "manufacturing_facility", text: "Manufacturing Facility Orientation (FDA 021)", note: "Only for locations manufacturing liquid oxygen (curbside filling)" },
     { id: "hazard_communication", text: "RM 1234 Hazard Communication Program Training", note: "Record with RM 1238 PPE Hazard Assessment attached (job description specific)" },
@@ -1759,6 +1766,9 @@ const JC427_PERSONNEL_SECTIONS = [
     { id: "hepatitis_b", text: "Hepatitis B Test or OP 515 Hepatitis B Vaccination Statement" },
     { id: "tb_test", text: "TB Test/Risk Assessment" },
     { id: "n95_fit_test", text: "Annual N95 Mask Fit Testing", answerType: "date", note: "For \"at risk\" employees — date only, blank if N/A" },
+    // The sheet's row text is a whole instruction, so it's matched by its
+    // opening words (sheetText) and shown under a short name.
+    { id: "n95_exemption", text: "N95 Fit Testing Exemption", sheetText: "If employee received exemption", answerType: "date", note: "Date HR approved the exemption — blank if N/A. Doesn't expire unless the employee is later fit tested" },
     { id: "respirator_clearance", text: "Confirmation of Medical Clearance for Respirator Use from 3M", note: "For initial fit testing after 2/1/2022" },
   ]},
 ];
@@ -1802,6 +1812,7 @@ const JC427_CLINICAL_COMPETENCIES = {
     { id: "cough_assist", text: "Cough Assist (BiWaze)" },
     { id: "cpap_bipap", text: "CPAP & BIPAP" },
     { id: "infant_monitor", text: "Infant Monitor" },
+    { id: "ipv", text: "Intrapulmonary Percussive Ventilation (IPV)" },
     { id: "invasive_ventilator", text: "Invasive Ventilator" },
     { id: "ltv_ventilator", text: "LTV Ventilator" },
     { id: "luisa_ventilator", text: "Luisa Ventilator" },
@@ -1839,6 +1850,7 @@ const JC427_INSTRUCTIONS = [
   { title: "Driver's License", body: "Required for ALL location employees at time of hire and every 3 years." },
   { title: "Policy Acknowledgment / Computer Password Confidentiality", body: "Print from ICIMS." },
   { title: "Mandatory Annual In-Services (SE 800)", body: "SE 800 is required annually for all employees." },
+  { title: "OK 700 Employee Annual BOP Requirement", body: "Only for locations servicing patients in Oklahoma." },
   { title: "Storage and Distribution Training (FDA 019)", body: "ENTER DATE ONLY (Initial & every 3 years). Required for ALL location employees at time of hire and every 3 years." },
   { title: "Manufacturing Facility Orientation (FDA 021)", body: "Only for those locations manufacturing liquid oxygen (curbside filling)." },
   { title: "RM 1234 Hazard Communication Program Training", body: "Record with RM 1238 PPE Hazard Assessment attached (job description specific)." },
@@ -1846,15 +1858,17 @@ const JC427_INSTRUCTIONS = [
   { title: "Hepatitis B Test or OP 515 Hepatitis B Vaccination Statement", body: "Print from ICIMS - If employee accepts, must have proof of vaccination. If employee no longer wants vaccine, a new form (OP 515) must be signed, refusing the vaccine series.\n\nMEDICAL INFORMATION MUST BE KEPT IN SEPARATE FILE." },
   { title: "TB Test / Risk Assessment", body: "KY employees: TB test and risk assessment at hire & annually. Complete KY 641 annually.\nIL, MD, NC and PA employees: TB test at hire only.\nWA employees: TB test and risk assessment at hire & annually. Complete WA 641 annually." },
   { title: "Annual N95 Mask Fit Testing", body: "Required for all \"at risk\" employees (PST, CST and RT) at hire and annually. Date only; leave blank if N/A." },
+  { title: "N95 Fit Testing Exemption", body: "If an employee does not pass the Medical Evaluation, or is unable to wear a respirator for any other non medical reason, the employee may apply for an exemption. If the employee received an exemption, enter the date the exemption was approved by HR (date only; leave blank if N/A). Refer to the N95 Mask Fit Testing Guidelines found on the Homepage > Forms > COVID-19 for additional information.\n\nAn approved exemption does not expire. If the employee is later fit tested and approved for an N95, the exemption no longer applies; a new exemption is required if the employee changes their mind and wants to be exempt, or has a qualifying event that requires an exemption." },
   { title: "Confirmation of Medical Clearance for Respirator Use (3M)", body: "Medical Clearance documentation is required prior to fit testing (for initial fit testing after 2/1/2022)." },
   { title: "Non-Clinical Competency Assessments", body: "Employees MUST complete online competencies, pertaining to their job responsibilities, on Docebo: My Training Not Completed - or use search tool. Completed Competency Assessment (SE form) and certificate are to be placed in employee file.\n\nNON-CLINICAL COMPETENCIES ARE NOT REQUIRED FOR CLINICIANS." },
   { title: "Clinical Competency Assessment (CCA) Online Trainings", body: "Clinicians MUST complete online competencies, pertaining to their job responsibilities, on Docebo: My Training Not Completed - or use search tool. Completed certificates are to be placed in employee file." },
   { title: "File Requirements", body: "ALL employees MUST have a Personnel file and a SEPARATE Medical File.\nEmployees transfilling or curbside filling liquid oxygen MUST have a SEPARATE FDA File." },
 ];
 
-// Date rules (getJC427ExpirationStatus and friends) live in ./jc427.js — they
-// mirror the template's own conditional formatting: 3 years with a 12-month
-// warning band, except N95 fit testing, which is annual.
+// Date rules (jc427ItemDateInfo and friends) live in ./jc427.js — they match
+// the template's own conditional formatting: 3 years with a 12-month warning
+// band, except N95 fit testing, which is annual, and the N95 exemption, which
+// doesn't expire and is judged together with the fit test.
 
 // Parses the real JC 427 "PERSONNEL RECORDS REVIEW" sheet by locating known
 // label/category text rather than hardcoded row numbers — row positions
@@ -1933,7 +1947,7 @@ function parseJC427Sheet(rows, sheetName) {
     JC427_ALL_ITEMS.filter(it => it.sheetBanner === banner).forEach(it => {
       let rowIdx = -1;
       for (let r = cursor; r < endRow; r++) {
-        if (norm((rows[r] || [])[0]).startsWith(norm(it.text))) { rowIdx = r; break; }
+        if (norm((rows[r] || [])[0]).startsWith(norm(it.sheetText || it.text))) { rowIdx = r; break; }
       }
       if (rowIdx === -1) return; // item text not found — skip rather than guess
       items.push({ ...it, rowIdx, comment: String((rows[rowIdx] || [])[commentsCol] ?? "").trim() });
@@ -1942,6 +1956,42 @@ function parseJC427Sheet(rows, sheetName) {
   });
 
   return { ok: true, slots, items, employeeNameRow, jobTitleRow, hireDateRow, commentsCol, employeeCols, headerCells };
+}
+
+// The whole template's layout: every sheet parseJC427Sheet recognizes (each
+// adds 10 employee columns), the item list and header rows from the first
+// one, and each item's row on every sheet (rowIdxBySheet). Throws if no
+// sheet is recognized.
+function parseJC427Template(wb) {
+  const parsed = [];
+  for (const name of wb.SheetNames) {
+    const rows = XLSX.utils.sheet_to_json(wb.Sheets[name], { header: 1, defval: "" });
+    const result = parseJC427Sheet(rows, name);
+    if (result.ok) parsed.push({ name, result });
+  }
+  if (parsed.length === 0) throw new Error("template not recognized");
+  parsed.forEach(({ name, result }) => {
+    if (result.items.length < JC427_ALL_ITEMS.length) {
+      console.warn(`[JC 427] "${name}" in the bundled template only matched ${result.items.length} of ${JC427_ALL_ITEMS.length} expected items — some row text may not exactly match what this app expects.`);
+    }
+  });
+  const first = parsed[0].result;
+  const items = first.items.map(it => {
+    const rowIdxBySheet = {};
+    parsed.forEach(({ name, result }) => {
+      const own = result.items.find(x => x.id === it.id);
+      if (own) rowIdxBySheet[name] = own.rowIdx;
+    });
+    return { ...it, rowIdxBySheet };
+  });
+  return {
+    items,
+    sheetNames: parsed.map(p => p.name),
+    meta: {
+      employeeNameRow: first.employeeNameRow, jobTitleRow: first.jobTitleRow, hireDateRow: first.hireDateRow,
+      commentsCol: first.commentsCol, employeeCols: first.employeeCols, headerCells: first.headerCells,
+    },
+  };
 }
 
 // Builds the flat list of cell writes for JC 427 — mirrors buildVehicleWrites/
@@ -1987,8 +2037,16 @@ function buildJC427Writes(slots, items, answers, dates, comments, meta, visitMet
     }
   });
 
+  // The item's row on that page (see parseJC427Template): an item a
+  // page doesn't have is skipped on that page rather than written to the row
+  // the first page uses. Items from before rowIdxBySheet existed fall back to
+  // the single row they carry.
+  const rowOn = (item, sheetName) => (item.rowIdxBySheet ? item.rowIdxBySheet[sheetName] : item.rowIdx);
+
   items.forEach(item => {
     slots.forEach(slot => {
+      const rowIdx = rowOn(item, slot.sheetName);
+      if (rowIdx == null) return;
       const key = jc427Key(item.id, slot);
       const note = jc427Comment(comments, item.id, slot) || null;
       let value = "", serial = null;
@@ -1999,18 +2057,20 @@ function buildJC427Writes(slots, items, answers, dates, comments, meta, visitMet
         value = String(dates[key] || "").trim();
         serial = excelSerialFromUsDate(value);
       }
-      if (value || note) writes.push({ sheetName: slot.sheetName, rowIdx: item.rowIdx, col: slot.col, value, serial, note });
+      if (value || note) writes.push({ sheetName: slot.sheetName, rowIdx, col: slot.col, value, serial, note });
     });
 
     if (meta.commentsCol != null) {
       sheetNames.forEach(sheetName => {
+        const rowIdx = rowOn(item, sheetName);
+        if (rowIdx == null) return;
         const lines = slots
           .filter(s => s.sheetName === sheetName)
           .map(s => { const c = jc427Comment(comments, item.id, s); return c ? `${nameOf(s)}: ${c}` : null; })
           .filter(Boolean);
         if (lines.length === 0) return;
         const guidance = String(item.comment || "").trim();
-        writes.push({ sheetName, rowIdx: item.rowIdx, col: meta.commentsCol, value: [guidance, ...lines].filter(Boolean).join("\n") });
+        writes.push({ sheetName, rowIdx, col: meta.commentsCol, value: [guidance, ...lines].filter(Boolean).join("\n") });
       });
     }
   });
@@ -3174,9 +3234,9 @@ function PersonnelRecordsPanel({ slots, items, answers, setAnswers, dates, setDa
   );
 }
 
-// JC 427 entry layout: one employee card open at a time. Inside it, the 15
+// JC 427 entry layout: one employee card open at a time. Inside it, the 17
 // required records are a compact two-column Y / N / N/A checklist, and each
-// competency category (20 non-clinical, 24 clinical — mostly blank for any
+// competency category (20 non-clinical, 25 clinical — mostly blank for any
 // one employee) is its own collapsible list, collapsed until opened. The old
 // layout listed all 59 items with a comment box under each for every
 // employee, so ten employees meant roughly 600 rows of scrolling.
@@ -3186,13 +3246,23 @@ function PersonnelRecordsPanel({ slots, items, answers, setAnswers, dates, setDa
 // rules (./jc427.js). Comments are per employee and stay behind each row's
 // note button until there is one; on export a comment becomes a note on that
 // employee's cell plus a "Name: comment" line in the row's Comments column.
-const JC427_STATUS_BG     = { red: T.errorBg, yellow: "#fff9c4", green: T.successBg };
-const JC427_STATUS_BORDER = { red: T.errorBorder, yellow: "#e8a317", green: T.successBorder };
+// "exempt" / "superseded" are the N95 fit test and exemption judged together
+// (see ./jc427.js): shown, but neutral, because neither is a finding.
+const JC427_STATUS_BG     = { red: T.errorBg, yellow: "#fff9c4", green: T.successBg, exempt: T.gray50, superseded: T.gray50 };
+const JC427_STATUS_BORDER = { red: T.errorBorder, yellow: "#e8a317", green: T.successBorder, exempt: T.gray300, superseded: T.gray300 };
 const JC427_STATUS_PILL   = {
-  red:    { fg: T.error,   bg: T.errorBg,   border: T.errorBorder,   word: "Expired" },
-  yellow: { fg: "#8a5300", bg: "#fff4cc",   border: "#e8a317",       word: "Expires" },
-  green:  { fg: T.success, bg: T.successBg, border: T.successBorder, word: "Valid to" },
+  red:        { fg: T.error,   bg: T.errorBg,   border: T.errorBorder,   word: "Expired" },
+  yellow:     { fg: "#8a5300", bg: "#fff4cc",   border: "#e8a317",       word: "Expires" },
+  green:      { fg: T.success, bg: T.successBg, border: T.successBorder, word: "Valid to" },
+  exempt:     { fg: T.gray700, bg: T.gray100,   border: T.gray300 },
+  superseded: { fg: T.gray700, bg: T.gray100,   border: T.gray300 },
 };
+function jc427StatusText(info) {
+  if (info.status === "exempt") return `Exempt since ${info.exemptSince}`;
+  if (info.status === "superseded") return `Replaced by fit test ${info.supersededBy}`;
+  if (!info.expires) return "Does not expire";
+  return `${JC427_STATUS_PILL[info.status].word} ${info.expires}`;
+}
 const JC427_COMPETENCY_CATEGORIES = ["Non-Clinical Competency Assessments", "Clinical Competency Assessments"];
 
 function JC427Chevron({ open }) {
@@ -3217,10 +3287,11 @@ function JC427Pill({ fg, bg, border, children }) {
 // under the row once it exists; the text box only opens on demand.
 // statusBelow puts a date's status under the label (the narrow two-column
 // checklist) instead of beside the date field (the full-width competency lists).
-function JC427Row({ item, who, answer, onAnswer, date, onDate, comment, onComment, noteOpen, onToggleNote, statusBelow }) {
-  const info = item.answerType === "date" ? jc427DateInfo(date, item.id) : null;
+// info is the date's status for this employee (jc427ItemDateInfo), worked out
+// by the panel because the N95 pair depends on the employee's other dates.
+function JC427Row({ item, who, answer, onAnswer, date, info, onDate, comment, onComment, noteOpen, onToggleNote, statusBelow }) {
   const pill = info ? JC427_STATUS_PILL[info.status] : null;
-  const statusText = info ? `${pill.word} ${info.expires}` : "";
+  const statusText = info ? jc427StatusText(info) : "";
   const hasNote = !!String(comment || "").trim();
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 6, padding: "8px 0", borderBottom: `1px solid ${T.gray100}` }}>
@@ -3315,10 +3386,9 @@ function JC427Panel({ slots, items, answers, setAnswers, dates, setDates, commen
     .filter(g => g.items.length > 0);
 
   const needsText = n => `${n} need${n === 1 ? "s" : ""} attention`;
-  const isFlagged = (it, key) => {
-    if (it.answerType === "yn") return answers[key] === "no";
-    const st = getJC427ExpirationStatus(dates[key], it.id);
-    return st === "red" || st === "yellow";
+  const isFlagged = (it, s) => {
+    if (it.answerType === "yn") return answers[jc427Key(it.id, s)] === "no";
+    return isJC427DateFinding(getJC427ItemStatus(it.id, s, dates));
   };
 
   const labelStyle = { display: "block", fontSize: 11.5, fontWeight: 700, color: T.gray600, textTransform: "uppercase", letterSpacing: "0.06em", marginBottom: 4 };
@@ -3331,6 +3401,7 @@ function JC427Panel({ slots, items, answers, setAnswers, dates, setDates, commen
       item: it, who,
       answer: answers[key], onAnswer: v => setAnswers(p => ({ ...p, [key]: v })),
       date: dates[key] || "", onDate: v => setDates(p => ({ ...p, [key]: v })),
+      info: it.answerType === "date" ? jc427ItemDateInfo(it.id, s, dates) : null,
       comment: comments[key] ?? "", onComment: v => setComments(p => ({ ...p, [key]: v })),
       noteOpen: noteKey === key, onToggleNote: () => setNoteKey(k => (k === key ? null : key)),
     };
@@ -3363,7 +3434,7 @@ function JC427Panel({ slots, items, answers, setAnswers, dates, setDates, commen
         ynRequired.forEach(it => { if (answers[jc427Key(it.id, s)]) answered++; });
         items.forEach(it => {
           const key = jc427Key(it.id, s);
-          if (isFlagged(it, key)) issues++;
+          if (isFlagged(it, s)) issues++;
           if (it.answerType === "date" && dates[key] && JC427_COMPETENCY_CATEGORIES.includes(it.category)) dated++;
         });
         const complete = ynRequired.length > 0 && answered === ynRequired.length;
@@ -3442,7 +3513,7 @@ function JC427Panel({ slots, items, answers, setAnswers, dates, setDates, commen
                       g.items.forEach(it => {
                         const key = jc427Key(it.id, s);
                         if (dates[key]) gDated++;
-                        if (isFlagged(it, key)) gIssues++;
+                        if (isFlagged(it, s)) gIssues++;
                       });
                       return (
                         <div key={g.cat} style={{ border: `1px solid ${T.gray200}`, borderRadius: 10, overflow: "hidden" }}>
@@ -3945,39 +4016,27 @@ function SurveyPrepApp() {
   // Fetch + parse the bundled JC 427 template once per session (bytes are
   // never persisted, same convention as OP 541/541T's uploaded buffers).
   // Every sheet that parses successfully contributes its own 10 employee
-  // columns; item text/row layout is identical across all of them, so
-  // that's only taken from the first successful sheet. Only sets
-  // items/meta/sheetNames if a draft hadn't already restored them, since the
-  // template's content is static and shouldn't fight with restored state.
+  // columns. The item list and header layout come from the first sheet, but
+  // each item records its row on every sheet (rowIdxBySheet): the pages are
+  // meant to be identical, yet the 2026.08.25 corporate form had IPV on its
+  // first page only, which moved every row below it on pages 2–4. With each
+  // page's own rows, a mismatch like that can only leave an item off that
+  // page, never put an employee's answers on someone else's question.
+  //
+  // The layout always replaces whatever a restored draft held. It used to
+  // keep the draft's copy, on the idea that the template never changes — but
+  // it does (2026.08.25 added three rows), and a draft saved before an update
+  // would then miss the new questions and export into the old row numbers,
+  // landing answers one to three rows off in the new file.
   useEffect(() => {
     fetch(JC427_TEMPLATE_PATH)
       .then(res => { if (!res.ok) throw new Error(`HTTP ${res.status}`); return res.arrayBuffer(); })
       .then(buf => {
         setJc427BufferBytes(new Uint8Array(buf));
-        const wb = XLSX.read(buf, { type: "array" });
-        let firstParsed = null;
-        const foundSheetNames = [];
-        for (const name of wb.SheetNames) {
-          const ws = wb.Sheets[name];
-          const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: "" });
-          const result = parseJC427Sheet(rows, name);
-          if (!result.ok) continue;
-          foundSheetNames.push(name);
-          if (!firstParsed) firstParsed = result;
-        }
-        if (!firstParsed) throw new Error("template not recognized");
-        if (firstParsed.items.length < JC427_ALL_ITEMS.length) {
-          console.warn(`[JC 427] Bundled template only matched ${firstParsed.items.length} of ${JC427_ALL_ITEMS.length} expected items — some row text may not exactly match what this app expects.`);
-        }
-        setJc427Items(prev => prev.length > 0 ? prev : firstParsed.items);
-        setJc427SheetNames(prev => prev.length > 0 ? prev : foundSheetNames);
-        // headerCells is filled in even on a restored draft: it was added
-        // after drafts started persisting jc427Meta, and the template it
-        // describes is the same static file either way.
-        setJc427Meta(prev => prev ? { ...prev, headerCells: prev.headerCells || firstParsed.headerCells } : {
-          employeeNameRow: firstParsed.employeeNameRow, jobTitleRow: firstParsed.jobTitleRow, hireDateRow: firstParsed.hireDateRow,
-          commentsCol: firstParsed.commentsCol, employeeCols: firstParsed.employeeCols, headerCells: firstParsed.headerCells,
-        });
+        const layout = parseJC427Template(XLSX.read(buf, { type: "array" }));
+        setJc427Items(layout.items);
+        setJc427SheetNames(layout.sheetNames);
+        setJc427Meta(layout.meta);
         setJc427TemplateStatus("ready");
       })
       .catch(() => setJc427TemplateStatus("error"));
@@ -4073,7 +4132,7 @@ function SurveyPrepApp() {
         if (item.answerType === "yn") {
           if (jc427Answers[key] === "no") no++;
         } else {
-          const status = getJC427ExpirationStatus(jc427Dates[key], item.id);
+          const status = getJC427ItemStatus(item.id, slot, jc427Dates);
           if (status === "red") expired++;
           else if (status === "yellow") expiring++;
         }

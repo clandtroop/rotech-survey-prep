@@ -478,16 +478,18 @@ function loadVisits() {
   try { const r = localStorage.getItem(VISITS_KEY); return r ? JSON.parse(r) : []; } catch { return []; }
 }
 // Title line for a saved visit in the Saved Visits panel and the Dashboard's
-// Recent Visits card: "Location (Lawson #) — Date". Built from the visit's
-// meta at display time, so every visit shows it, including ones saved before
-// this format existed. Must return a string: rendering the meta object itself
-// crashes the page.
+// Recent Visits card: "City, ST (Lawson #) — Visit Date: 12/3/2026". City and
+// state lead because most locations share a name ("Rotech"); meta.city already
+// holds "City, ST", filled from the roster when a Lawson # is picked. Falls back
+// to the location name for a visit with no city. Built from the visit's meta at
+// display time, so visits saved before this format existed show it too. Must
+// return a string: rendering the meta object itself crashes the page.
 function visitTitle(v) {
   const m = v.meta || {};
-  const location = m.location || "Unknown Location";
+  const place = m.city || m.location || "Unknown Location";
   const lawson = m.lawson ? ` (${m.lawson})` : "";
-  const date = m.date ? ` — ${m.date}` : "";
-  return `${location}${lawson}${date}`;
+  const date = m.date ? ` — Visit Date: ${m.date}` : "";
+  return `${place}${lawson}${date}`;
 }
 function saveVisitToStorage(visit) {
   try {

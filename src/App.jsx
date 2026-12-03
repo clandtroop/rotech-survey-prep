@@ -477,6 +477,18 @@ function clearDraft() {
 function loadVisits() {
   try { const r = localStorage.getItem(VISITS_KEY); return r ? JSON.parse(r) : []; } catch { return []; }
 }
+// Title line for a saved visit in the Saved Visits panel and the Dashboard's
+// Recent Visits card: "Location (Lawson #) — Date". Built from the visit's
+// meta at display time, so every visit shows it, including ones saved before
+// this format existed. Must return a string: rendering the meta object itself
+// crashes the page.
+function visitTitle(v) {
+  const m = v.meta || {};
+  const location = m.location || "Unknown Location";
+  const lawson = m.lawson ? ` (${m.lawson})` : "";
+  const date = m.date ? ` — ${m.date}` : "";
+  return `${location}${lawson}${date}`;
+}
 function saveVisitToStorage(visit) {
   try {
     const visits = loadVisits();
@@ -5594,7 +5606,7 @@ function SurveyPrepApp() {
                 <div key={v.id} style={{ background: T.white, border: `1px solid ${T.gray200}`, borderRadius: 10, padding: "10px 14px" }}>
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
                     <div>
-                      <div style={{ fontSize: 13.5, fontWeight: 600, color: T.ink }}>{v.meta}</div>
+                      <div style={{ fontSize: 13.5, fontWeight: 600, color: T.ink }}>{visitTitle(v)}</div>
                       <div style={{ fontSize: 11.5, color: T.gray500, marginTop: 2 }}>Saved {new Date(v.savedAt).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}</div>
                     </div>
                     <div style={{ display: "flex", gap: 8 }}>
@@ -5732,7 +5744,7 @@ function SurveyPrepApp() {
                 {savedVisits.slice(0, 5).map(v => (
                   <div key={v.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, padding: "10px 12px", margin: "2px 0", borderRadius: T.radius }}>
                     <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 14.5, fontWeight: 600, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{v.meta}</div>
+                      <div style={{ fontSize: 14.5, fontWeight: 600, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{visitTitle(v)}</div>
                       <div style={{ fontSize: 12.5, color: T.gray500, marginTop: 2 }}>
                         Saved {new Date(v.savedAt).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}
                       </div>

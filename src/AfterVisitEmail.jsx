@@ -459,7 +459,8 @@ function ChecklistNotice({ checklist, onOpenChecklist, compact }) {
 }
 
 export default function AfterVisitEmail({ visit, draft, setDraft, signature, setSignature, checklist, totals, onOpenChecklist, onOpenDashboard }) {
-  const { meta = {}, findings = [], followUpDisplay = "", hasVisit } = visit;
+  // place: "City, ST (Lawson)", worked out by the app from the roster.
+  const { meta = {}, place = "", findings = [], followUpDisplay = "", hasVisit } = visit;
   const d = normalizeDraft(draft);
   const b = activeBucket(d);
   const virtual = d.visitType === "virtual";
@@ -725,7 +726,7 @@ export default function AfterVisitEmail({ visit, draft, setDraft, signature, set
       <div style={{ ...cardStyle(), padding: "20px 22px", marginBottom: 16 }}>
         <h3 style={{ margin: "0 0 4px", fontSize: 15.5, color: T.ink }}>1 &nbsp;Pick the priority items</h3>
         <p style={{ margin: 0, fontSize: 13, color: T.gray600 }}>
-          <b>{meta.location || "This visit"}</b>{meta.city ? ` · ${meta.city}` : ""} — {findings.length} finding{findings.length === 1 ? "" : "s"} marked Issue.
+          <b>{meta.location || meta.lawson || meta.city ? place || meta.location : "This visit"}</b> — {findings.length} finding{findings.length === 1 ? "" : "s"} marked Issue.
           {" "}Nothing is listed in the email until you tick it; each ticked item can be reworded.
           {" "}<b style={{ color: listedCount ? T.blue600 : T.gray600 }}>{listedCount} in the email.</b>
           {virtual && <>{" "}Picks are kept per session, so switching sessions above leaves this one as you left it.</>}

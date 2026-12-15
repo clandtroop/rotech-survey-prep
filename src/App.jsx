@@ -8,7 +8,7 @@ import { onAuthStateChanged, signInWithEmailAndPassword, signOut, updateProfile 
 import { describeSaveError, measureBytes, largestFields, formatBytes, findFirestoreProblems, fatalProblems, SAFE_DOC_LIMIT, FIRESTORE_DOC_LIMIT, VisitTooLargeError, VisitInvalidError } from "./cloudSave";
 import { importChunk, exportFailureMessage, registerServiceWorkerUpdater } from "./chunkRecovery";
 import { T, cardStyle, Icon, metaLabel, metaField, btnPrimary, btnOutline, BRAND } from "./theme";
-import { TREND_KEY, TRENDS_COLLECTION, loadTrendData } from "./trendData";
+import { TREND_KEY, TRENDS_COLLECTION, loadTrendData, locationLabel, locationFileName } from "./trendData";
 import TrendDashboard from "./TrendDashboard";
 import ReadinessDashboard from "./ReadinessDashboard";
 import { HandHygieneCard, HandHygieneTracker } from "./HandHygiene";
@@ -439,11 +439,11 @@ function deletePdfSnapshot(id) {
 
 // Fail-safe: always push a real file to disk, independent of localStorage and
 // independent of whether the user actually completes/saves the print dialog.
-function downloadBackupFile(snapshot, prefix) {
+function downloadBackupFile(snapshot, prefix, rosterByLawson) {
   try {
     const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: "application/json" });
     const url  = URL.createObjectURL(blob);
-    const loc  = (snapshot.location || "Location").replace(/\s+/g, "_");
+    const loc  = locationFileName(snapshot.meta || snapshot, rosterByLawson);
     const date = (snapshot.date || "").replace(/\//g, "-") || new Date().toISOString().slice(0, 10);
     const a = document.createElement("a");
     a.href = url;
@@ -478,18 +478,37 @@ function loadVisits() {
   try { const r = localStorage.getItem(VISITS_KEY); return r ? JSON.parse(r) : []; } catch { return []; }
 }
 // Title line for a saved visit in the Saved Visits panel and the Dashboard's
-// Recent Visits card: "City, ST (Lawson #) — Visit Date: 12/3/2026". City and
-// state lead because most locations share a name ("Rotech"); meta.city already
-// holds "City, ST", filled from the roster when a Lawson # is picked. Falls back
-// to the location name for a visit with no city. Built from the visit's meta at
-// display time, so visits saved before this format existed show it too. Must
-// return a string: rendering the meta object itself crashes the page.
-function visitTitle(v) {
-  const m = v.meta || {};
-  const place = m.city || m.location || "Unknown Location";
-  const lawson = m.lawson ? ` (${m.lawson})` : "";
+// Recent Visits card, and for a PDF History entry: "City, ST (Lawson #) —
+// Visit Date: 12/3/2026". City and state lead because most locations share a
+// name ("Rotech"); see locationLabel. Built from the visit's meta at display
+// time, so visits saved before this format existed show it too. Must return a
+// string: rendering the meta object itself crashes the page.
+function visitTitle(meta, rosterByLawson) {
+  const m = meta || {};
   const date = m.date ? ` — Visit Date: ${m.date}` : "";
-  return `${place}${lawson}${date}`;
+  return `${locationLabel(m, rosterByLawson)}${date}`;
+}
+
+// True when a saved visit or PDF History entry matches the search box: every
+// word typed has to appear somewhere in its city, state, Lawson #, location
+// name, visit date or specialist, so "glen md" or "92110" both find
+// "Glen Burnie, MD (92110)".
+function matchesVisitSearch(meta, rosterByLawson, query) {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  if (!words.length) return true;
+  const m = meta || {};
+  const hay = [visitTitle(m, rosterByLawson), m.location, m.city, m.lawson, m.specialist].join(" ").toLowerCase();
+  return words.every(w => hay.includes(w));
+}
+
+// Search box above the Saved Visits list and the Follow-Up Dashboard. Styled
+// like the Location Roster's search.
+function VisitSearchBox({ value, onChange }) {
+  return (
+    <input type="search" value={value} onChange={e => onChange(e.target.value)}
+      aria-label="Search by city, state or Lawson #" placeholder="Search by city, state or Lawson #…"
+      style={{ width: "100%", padding: "8px 12px", fontSize: 13, border: `1px solid ${T.gray200}`, borderRadius: 6, marginBottom: 12, boxSizing: "border-box", color: T.ink, fontFamily: "inherit" }} />
+  );
 }
 function saveVisitToStorage(visit) {
   try {
@@ -903,6 +922,9 @@ async function ensureChecklistDoc(visit, visitId) {
       meta: {
         location: visit.meta?.location || "",
         lawson: visit.meta?.lawson || "",
+        // Lets the checklist page show "City, ST (Lawson)" to someone who opens
+        // the link without signing in, when the roster can't be read.
+        city: visit.meta?.city || "",
         date: visit.meta?.date || "",
         specialist: visit.meta?.specialist || "",
       },
@@ -2513,6 +2535,21 @@ function ChecklistView({ visitId }) {
     return () => unsub();
   }, [visitId]);
 
+  // Checklists made before they stored a city have only the location name
+  // ("Rotech" for most), so look the city up in the roster by Lawson #. The
+  // roster is readable only when signed in; anyone else sees the name.
+  const [rosterEntry, setRosterEntry] = useState(null);
+  const lookupLawson = doc_ && !doc_.meta?.city ? String(doc_.meta?.lawson || "").trim() : "";
+  useEffect(() => {
+    if (!lookupLawson || lookupLawson === "other") return;
+    let cancelled = false;
+    auth.authStateReady()
+      .then(() => auth.currentUser ? getDoc(doc(db, "locations", lookupLawson)) : null)
+      .then(snap => { if (!cancelled && snap?.exists()) setRosterEntry(snap.data()); })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [lookupLawson]);
+
   function toggleItem(itemId) {
     if (!doc_) return;
     const categories = doc_.categories.map(it => it.id === itemId ? { ...it, done: !it.done } : it);
@@ -2553,7 +2590,7 @@ function ChecklistView({ visitId }) {
         <div style={{ padding: "20px 24px" }}>
           <div style={{ fontWeight: 700, fontSize: 18, color: BRAND }}>Follow-Up Checklist</div>
           <div style={{ fontSize: 13, color: T.gray600, marginTop: 4 }}>
-            {doc_.meta?.location} {doc_.meta?.lawson ? `(#${doc_.meta.lawson})` : ""} — visited {doc_.meta?.date}
+            {locationLabel(doc_.meta, rosterEntry ? new Map([[lookupLawson, rosterEntry]]) : null)} — visited {doc_.meta?.date}
           </div>
           <div style={{ fontSize: 13, color: T.gray600, marginTop: 2 }}>Specialist: {doc_.meta?.specialist}</div>
 
@@ -2819,11 +2856,12 @@ function PolicyDatesPanel({ policyDates, onReload }) {
 // Lists every followUpChecklists doc across all locations so a specialist can
 // triage outstanding follow-ups instead of hunting down individual old
 // ?checklist=<id> links one at a time.
-function FollowUpDashboard() {
+function FollowUpDashboard({ rosterByLawson }) {
   const [checklists, setChecklists] = useState([]);
   const [loading, setLoading] = useState(true);
   const [showCompleted, setShowCompleted] = useState(false);
   const [copiedId, setCopiedId] = useState("");
+  const [search, setSearch] = useState("");
 
   useEffect(() => {
     const unsub = onSnapshot(
@@ -2846,8 +2884,14 @@ function FollowUpDashboard() {
     return () => unsub();
   }, []);
 
-  const open = checklists.filter(c => c.remaining > 0).sort((a, b) => a.createdAt - b.createdAt);
-  const completed = checklists.filter(c => c.remaining === 0).sort((a, b) => b.updatedAt - a.updatedAt);
+  const searching = search.trim() !== "";
+  const matching = checklists.filter(c => matchesVisitSearch(c.meta, rosterByLawson, search));
+  const open = matching.filter(c => c.remaining > 0).sort((a, b) => a.createdAt - b.createdAt);
+  const completed = matching.filter(c => c.remaining === 0).sort((a, b) => b.updatedAt - a.updatedAt);
+  const openTotal = checklists.filter(c => c.remaining > 0).length;
+  // A search also looks through completed checklists, so show their matches
+  // without making the user expand the list to find them.
+  const completedShown = showCompleted || searching;
 
   function linkFor(id) {
     const url = new URL(window.location.href);
@@ -2869,7 +2913,7 @@ function FollowUpDashboard() {
       <div style={rowStyle}>
         <div>
           <div style={{ fontSize: 14, fontWeight: 600, color: T.ink }}>
-            {c.meta.location || "Unknown location"} {c.meta.lawson ? `(#${c.meta.lawson})` : ""}
+            {locationLabel(c.meta, rosterByLawson)}
           </div>
           <div style={{ fontSize: 12, color: T.gray600, marginTop: 2 }}>
             Visited {c.meta.date || "—"} · {c.meta.specialist || "—"} · created {c.createdAt ? new Date(c.createdAt).toLocaleDateString("en-US") : "—"}
@@ -2912,21 +2956,27 @@ function FollowUpDashboard() {
   return (
     <div style={{ padding: "16px 24px" }}>
       <div style={{ fontSize: 16, fontWeight: 700, color: BRAND, marginBottom: 4 }}>Follow-Up Dashboard</div>
-      <div style={{ fontSize: 12, color: T.gray500, marginBottom: 16 }}>
-        {open.length} open · {completed.length} completed — every follow-up checklist ever generated, across all locations
+      <div style={{ fontSize: 12, color: T.gray500, marginBottom: 12 }}>
+        {openTotal} open · {checklists.length - openTotal} completed — every follow-up checklist ever generated, across all locations
       </div>
+      <VisitSearchBox value={search} onChange={setSearch} />
 
-      {open.length === 0 && (
-        <div style={{ fontSize: 13, color: T.gray600, padding: "12px 0" }}>No open follow-ups — everything's been checked off. 🎉</div>
+      {searching && matching.length === 0 ? (
+        <div style={{ fontSize: 13, color: T.gray600, padding: "12px 0" }}>No checklists match “{search.trim()}”.</div>
+      ) : open.length === 0 && (
+        <div style={{ fontSize: 13, color: T.gray600, padding: "12px 0" }}>
+          {searching ? "No open follow-ups match — completed ones are below." : "No open follow-ups — everything's been checked off. 🎉"}
+        </div>
       )}
       {open.map(c => <Row key={c.id} c={c} />)}
 
       {completed.length > 0 && (
         <div style={{ marginTop: 20 }}>
-          <button onClick={() => setShowCompleted(v => !v)} style={{ fontSize: 12, color: BRAND, background: "none", border: "none", cursor: "pointer", fontWeight: 600, padding: 0 }}>
-            {showCompleted ? "▾" : "▸"} {completed.length} completed checklist{completed.length !== 1 ? "s" : ""}
+          <button onClick={() => setShowCompleted(v => !v)} disabled={searching}
+            style={{ fontSize: 12, color: BRAND, background: "none", border: "none", cursor: searching ? "default" : "pointer", fontWeight: 600, padding: 0 }}>
+            {completedShown ? "▾" : "▸"} {completed.length} completed checklist{completed.length !== 1 ? "s" : ""}{searching ? " matching" : ""}
           </button>
-          {showCompleted && <div style={{ marginTop: 10 }}>{completed.map(c => <Row key={c.id} c={c} />)}</div>}
+          {completedShown && <div style={{ marginTop: 10 }}>{completed.map(c => <Row key={c.id} c={c} />)}</div>}
         </div>
       )}
     </div>
@@ -3926,6 +3976,7 @@ function SurveyPrepApp() {
   }, []);
   const [pdfHistory, setPdfHistory]   = useState(loadPdfHistory);
   const [showVisits, setShowVisits] = useState(false);
+  const [visitSearch, setVisitSearch] = useState("");
   const [showPdfReminder, setShowPdfReminder] = useState(false);
   const [checklistLink, setChecklistLink] = useState("");
   const [checklistLinkCopied, setChecklistLinkCopied] = useState(false);
@@ -4694,7 +4745,7 @@ function SurveyPrepApp() {
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      const loc = (meta.location || "Location").replace(/\s+/g, "_");
+      const loc = locationFileName(meta, rosterByLawson);
       a.download = `JC427_${loc}_${meta.date ? meta.date.replace(/\//g, "-") : "completed"}.xlsx`;
       document.body.appendChild(a);
       a.click();
@@ -5220,12 +5271,10 @@ function SurveyPrepApp() {
       const blob   = new Blob([outBuf], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
       const url    = URL.createObjectURL(blob);
       const a      = document.createElement("a");
-      const loc    = (meta.location || "Location").replace(/\s+/g, "_");
-      // meta.city is a single free-text "City / State" field (e.g. "Springfield, IL")
-      const city   = (meta.city || "").replace(/[\\/:*?"<>|]/g, "").replace(/,\s*/g, "_").replace(/\s+/g, "_");
+      const loc    = locationFileName(meta, rosterByLawson);
       const date   = (meta.date     || "").replace(/\//g, "-");
       a.href     = url;
-      a.download = `FollowUp_${loc}${city ? `_${city}` : ""}_${date}.xlsx`;
+      a.download = `FollowUp_${loc}_${date}.xlsx`;
       a.click();
       URL.revokeObjectURL(url);
 
@@ -5238,7 +5287,7 @@ function SurveyPrepApp() {
   function exportPDF() {
     const snapshot = {
       id: `pdf_${Date.now()}`,
-      label: `${meta.location || "Unknown Location"} — ${meta.date || "No Date"}`,
+      label: visitTitle(meta, rosterByLawson),
       location: meta.location || "",
       city: meta.city || "",
       specialist: meta.specialist || "",
@@ -5248,14 +5297,14 @@ function SurveyPrepApp() {
     };
     savePdfSnapshot(snapshot);
     setPdfHistory(loadPdfHistory());
-    const backupOk = downloadBackupFile(snapshot, "Rotech_Backup");
+    const backupOk = downloadBackupFile(snapshot, "Rotech_Backup", rosterByLawson);
     if (!backupOk) alert("Warning: automatic backup download failed. Please make sure to save the PDF from the print dialog.");
 
     // Browsers suggest document.title as the default filename in the
     // "Save as PDF" print dialog — swap it in just for the print, then
     // restore it, so the suggested name actually reflects this visit
     // instead of the app's static page title.
-    const loc = meta.location || "Unknown Location";
+    const loc = locationLabel(meta, rosterByLawson);
     const dateStr = (meta.date || "").replace(/\//g, "-");
     const prevTitle = document.title;
     document.title = `${loc} - Survey Prep Visit Overview${dateStr ? ` - ${dateStr}` : ""}`;
@@ -5312,7 +5361,7 @@ function SurveyPrepApp() {
   function printJC427Report() {
     // Same filename trick as exportPDF: browsers suggest document.title as
     // the "Save as PDF" name.
-    const loc = meta.location || "Unknown Location";
+    const loc = locationLabel(meta, rosterByLawson);
     const dateStr = (meta.date || "").replace(/\//g, "-");
     const prevTitle = document.title;
     document.title = `${loc} - JC 427 Personnel Records Report${dateStr ? ` - ${dateStr}` : ""}`;
@@ -5322,7 +5371,7 @@ function SurveyPrepApp() {
     setTimeout(restoreTitle, 5000);
   }
   function downloadJC427Report() {
-    if (!downloadJC427ReportHtml(jc427ReportRef.current, meta)) {
+    if (!downloadJC427ReportHtml(jc427ReportRef.current, meta, locationLabel(meta, rosterByLawson))) {
       alert("The report hasn't finished rendering yet — try again in a moment.");
     }
   }
@@ -5402,6 +5451,10 @@ function SurveyPrepApp() {
 
   const specialistFirstName = (meta.specialist || "").trim().split(/\s+/)[0] || "there";
 
+  // What the Saved Visits panel's search box leaves showing, in both its lists.
+  const shownVisits = savedVisits.filter(v => matchesVisitSearch(v.meta, rosterByLawson, visitSearch));
+  const shownPdfs = pdfHistory.filter(s => matchesVisitSearch(s.meta || s, rosterByLawson, visitSearch));
+
   // Shown wherever the saved-visit list is. Without it a failed read looks
   // exactly like "you have no visits from other devices", which is how a sync
   // problem stays invisible for weeks.
@@ -5434,7 +5487,7 @@ function SurveyPrepApp() {
     const checkStatus = !currentVisitId ? "unsaved"
       : checklistCheck.id === currentVisitId && checklistCheck.status !== "idle" ? checklistCheck.status : "checking";
     return {
-      visit: { meta, findings, followUpDisplay, hasVisit: !!(meta.location || meta.lawson || currentVisitId || findings.length) },
+      visit: { meta, place: locationLabel(meta, rosterByLawson), findings, followUpDisplay, hasVisit: !!(meta.location || meta.lawson || currentVisitId || findings.length) },
       draft: afterVisitEmail,
       setDraft: updateAfterVisitEmail,
       totals,
@@ -5600,15 +5653,19 @@ function SurveyPrepApp() {
             </button>
           </div>
           {visitSyncBanner}
+          {/* Filters both lists in this panel: Saved Visits and PDF History. */}
+          {(savedVisits.length > 0 || pdfHistory.length > 0) && <VisitSearchBox value={visitSearch} onChange={setVisitSearch} />}
           {savedVisits.length === 0 ? (
             <div style={{ fontSize: 13, color: T.gray500 }}>No saved visits yet. Use "Save Progress" to save the current visit.</div>
+          ) : shownVisits.length === 0 ? (
+            <div style={{ fontSize: 13, color: T.gray500 }}>No saved visits match “{visitSearch.trim()}”.</div>
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              {savedVisits.map(v => (
+              {shownVisits.map(v => (
                 <div key={v.id} style={{ background: T.white, border: `1px solid ${T.gray200}`, borderRadius: 10, padding: "10px 14px" }}>
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
                     <div>
-                      <div style={{ fontSize: 13.5, fontWeight: 600, color: T.ink }}>{visitTitle(v)}</div>
+                      <div style={{ fontSize: 13.5, fontWeight: 600, color: T.ink }}>{visitTitle(v.meta, rosterByLawson)}</div>
                       <div style={{ fontSize: 11.5, color: T.gray500, marginTop: 2 }}>Saved {new Date(v.savedAt).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}</div>
                     </div>
                     <div style={{ display: "flex", gap: 8 }}>
@@ -5625,12 +5682,14 @@ function SurveyPrepApp() {
           <div style={{ fontWeight: 700, fontSize: 14, color: T.blue600, marginTop: 20, marginBottom: 10 }}>PDF History <span style={{ fontSize: 11, fontWeight: 400, color: T.gray500 }}>(last 15 generated)</span></div>
           {pdfHistory.length === 0 ? (
             <div style={{ fontSize: 13, color: T.gray500 }}>No PDFs generated yet. Click "⬇ Download PDF" in the Report view to generate and auto-save a snapshot.</div>
+          ) : shownPdfs.length === 0 ? (
+            <div style={{ fontSize: 13, color: T.gray500 }}>No PDFs match “{visitSearch.trim()}”.</div>
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              {pdfHistory.map(s => (
+              {shownPdfs.map(s => (
                 <div key={s.id} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", background: T.white, border: `1px solid ${T.gray200}`, borderRadius: 10, padding: "10px 14px" }}>
                   <div>
-                    <div style={{ fontSize: 13.5, fontWeight: 600, color: T.ink }}>{s.label}</div>
+                    <div style={{ fontSize: 13.5, fontWeight: 600, color: T.ink }}>{visitTitle(s.meta || s, rosterByLawson)}</div>
                     <div style={{ fontSize: 11.5, color: T.gray500, marginTop: 2 }}>
                       Generated {new Date(s.generatedAt).toLocaleString("en-US", { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" })}
                       {s.specialist ? ` · ${s.specialist}` : ""}
@@ -5746,7 +5805,7 @@ function SurveyPrepApp() {
                 {savedVisits.slice(0, 5).map(v => (
                   <div key={v.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, padding: "10px 12px", margin: "2px 0", borderRadius: T.radius }}>
                     <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 14.5, fontWeight: 600, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{visitTitle(v)}</div>
+                      <div style={{ fontSize: 14.5, fontWeight: 600, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{visitTitle(v.meta, rosterByLawson)}</div>
                       <div style={{ fontSize: 12.5, color: T.gray500, marginTop: 2 }}>
                         Saved {new Date(v.savedAt).toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}
                       </div>
@@ -6660,7 +6719,7 @@ function SurveyPrepApp() {
               savedVisitIds={savedVisits.map(v => v.id)} />
           )}
           {/* Follow-Up Dashboard tab content */}
-          {isFollowUpTab && <FollowUpDashboard />}
+          {isFollowUpTab && <FollowUpDashboard rosterByLawson={rosterByLawson} />}
           {/* Location Roster tab content */}
           {isRosterTab && <LocationRoster locations={locations} onReload={reloadLocations} />}
 

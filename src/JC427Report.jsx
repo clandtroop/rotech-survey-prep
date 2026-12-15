@@ -446,10 +446,12 @@ function DetailGrid({ chunk, categories, title, breakBefore }) {
 // every style inline, so the file needs nothing but a page skeleton around it.
 // The web font is linked the same way index.html does; offline it falls back
 // to the system sans without breaking layout.
-export function downloadJC427ReportHtml(rootEl, meta = {}) {
+// place is the "City, ST (Lawson)" label the app builds from the roster; it
+// names the file and the page title.
+export function downloadJC427ReportHtml(rootEl, meta = {}, place = "") {
   if (!rootEl) return false;
   const esc = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-  const loc = meta.location || "Location";
+  const loc = place || meta.location || "Location";
   const title = `JC 427 Report — ${loc}${meta.date ? ` — ${meta.date}` : ""}`;
   const html = `<!doctype html>
 <html lang="en">

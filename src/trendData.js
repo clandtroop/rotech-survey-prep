@@ -43,6 +43,30 @@ export function siteLabel(record, rosterByLawson) {
   return city || record.location || "Unknown";
 }
 
+// The same "City, ST (Lawson)" for showing a visit's location on screen and
+// in file names: saved visits, PDF history, follow-up checklists, the
+// after-visit email screen and downloads. City/state come from the roster
+// first, like siteLabel. Unlike siteLabel, which also groups Issue Trends and
+// so must not change, it falls back to the location name rather than a bare
+// "Lawson 92110" when no city is known (e.g. a follow-up checklist opened by
+// someone who isn't signed in, so the roster can't be read).
+export function locationLabel(meta, rosterByLawson) {
+  const m = meta || {};
+  const lawson = String(m.lawson || "").trim();
+  const listed = lawson && lawson !== "other";
+  const known = listed && rosterByLawson ? rosterByLawson.get(lawson) : null;
+  const rosterCity = known ? [known.city, known.state].filter(Boolean).join(", ") : "";
+  const place = rosterCity || String(m.city || "").trim() || String(m.location || "").trim() || "Unknown Location";
+  return listed ? `${place} (${lawson})` : place;
+}
+
+// locationLabel made safe for a file name: "Glen Burnie, MD (92110)" ->
+// "Glen_Burnie_MD_92110".
+export function locationFileName(meta, rosterByLawson) {
+  return locationLabel(meta, rosterByLawson)
+    .replace(/[\\/:*?"<>|(),]/g, " ").trim().replace(/\s+/g, "_");
+}
+
 // "2026-07" -> "Jul '26". Built from the parts rather than new Date(key) so it
 // can't slip a month backwards in a negative-offset timezone.
 export function monthLabel(key) {

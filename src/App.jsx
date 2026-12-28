@@ -2351,6 +2351,34 @@ function initStates() {
   return { states: s, comments: c };
 }
 
+// Report lines for a PDF History snapshot, built from the snapshot alone.
+// Snapshots don't carry OP 541/541T answers, so only the checklist sections
+// can be rebuilt. Any field may be missing on an older snapshot.
+function snapshotReportLines(snapshot) {
+  const states = snapshot.states || {};
+  const comments = snapshot.comments || {};
+  const tabComments = snapshot.tabComments || {};
+  const tabPatientInfo = snapshot.tabPatientInfo || {};
+  return SECTIONS.map((sec, si) => {
+    const items = sec.items.map((item, ii) => ({
+      text: item.text, state: states[`${si}-${ii}`], comment: comments[`${si}-${ii}`],
+    }));
+    const count = state => items.filter(i => i.state === state).length;
+    const isPatientForm = PATIENT_FORM_IDS.includes(sec.id);
+    return {
+      label: sec.label, ref: sec.ref,
+      yes: count("yes"), no: count("no"), na: count("na"),
+      pending: items.filter(i => !i.state).length, total: items.length,
+      issues: items.filter(i => i.state === "no").map(i => ({ text: i.text, comment: i.comment, type: "no" })),
+      observations: items.filter(i => i.state === "yes" && i.comment).map(i => ({ text: i.text, comment: i.comment })),
+      compliantItems: items.filter(i => i.state === "yes" && !i.comment).map(i => ({ text: i.text })),
+      tabComment: isPatientForm ? (tabComments[sec.id] || null) : null,
+      globalId:   isPatientForm ? (tabPatientInfo[sec.id]?.globalId || null) : null,
+      currentRx:  isPatientForm ? (tabPatientInfo[sec.id]?.currentRx || null) : null,
+    };
+  });
+}
+
 // ─── EXPIRED PRODUCTS FORM ───────────────────────────────────────────────────
 // Expired product found on a visit has to be reported on this Microsoft Form.
 // The questions that ask about it come from the uploaded OP 541 / 541T
@@ -3901,6 +3929,10 @@ function SurveyPrepApp() {
     };
   }, [showMoreActions]);
   const [reportLines, setReportLines] = useState([]);
+  // PDF History entry on screen in the "snapshot" view. Read-only: it must
+  // never be copied into the visit state above, because the draft effect and
+  // the 90-second cloud autosave would write it over the open visit.
+  const [pdfSnapshot, setPdfSnapshot] = useState(null);
   // Rendered JC 427 visual report — its outerHTML is what "Download HTML
   // report" saves (see downloadJC427ReportHtml).
   const jc427ReportRef = useRef(null);
@@ -5299,7 +5331,10 @@ function SurveyPrepApp() {
     setPdfHistory(loadPdfHistory());
     const backupOk = downloadBackupFile(snapshot, "Rotech_Backup", rosterByLawson);
     if (!backupOk) alert("Warning: automatic backup download failed. Please make sure to save the PDF from the print dialog.");
+    printOverview(meta);
+  }
 
+  function printOverview(meta) {
     // Browsers suggest document.title as the default filename in the
     // "Save as PDF" print dialog — swap it in just for the print, then
     // restore it, so the suggested name actually reflects this visit
@@ -5395,6 +5430,13 @@ function SurveyPrepApp() {
     setView("report");
     window.scrollTo({ top: 0 });
   }
+  // "Regenerate" in PDF History. Leaves the open visit exactly as it is.
+  function openPdfSnapshot(snapshot) {
+    setPdfSnapshot(snapshot);
+    setShowVisits(false);
+    setView("snapshot");
+    window.scrollTo({ top: 0 });
+  }
   function expiredCheckSubmitted() {
     const next = { ...expiredFormStatus };
     (expiredCheck || []).forEach(f => { next[f.key] = "submitted"; });
@@ -5447,7 +5489,10 @@ function SurveyPrepApp() {
   // on a sheet that doesn't apply to this location — has nothing to report, so
   // it's dropped from the report/PDF entirely: no header, no counts, no items.
   const isAllNaSection = s => s.total > 0 && s.na === s.total;
-  const visibleReportLines = reportLines.filter(s => !isAllNaSection(s));
+  // The report view renders either the open visit or a PDF History snapshot.
+  const isSnapshotView = view === "snapshot" && !!pdfSnapshot;
+  const reportMeta = isSnapshotView ? (pdfSnapshot.meta || pdfSnapshot) : meta;
+  const visibleReportLines = (isSnapshotView ? snapshotReportLines(pdfSnapshot) : reportLines).filter(s => !isAllNaSection(s));
 
   const specialistFirstName = (meta.specialist || "").trim().split(/\s+/)[0] || "there";
 
@@ -5696,48 +5741,7 @@ function SurveyPrepApp() {
                     </div>
                   </div>
                   <div style={{ display: "flex", gap: 8 }}>
-                    <button onClick={() => {
-                      // Load snapshot state
-                      const snapStates        = s.states        || {};
-                      const snapComments      = s.comments      || {};
-                      const snapTabComments   = s.tabComments   || {};
-                      const snapTabPatientInfo = s.tabPatientInfo || {};
-                      setMeta(s.meta || {});
-                      setStates(snapStates);
-                      setComments(snapComments);
-                      if (s.tabComments)     setTabComments(s.tabComments);
-                      if (s.tabPatientInfo)  setTabPatientInfo(s.tabPatientInfo);
-                      if (s.additionalComments !== undefined) setAdditionalComments(s.additionalComments);
-                      if (s.op541VehicleInfo) setOp541VehicleInfo(s.op541VehicleInfo);
-                      // Build reportLines directly from snapshot so report isn't blank
-                      const lines = SECTIONS.map((sec, si) => {
-                        const items = sec.items || [];
-                        const yes     = items.filter((_, ii) => snapStates[`${si}-${ii}`] === "yes").length;
-                        const no      = items.filter((_, ii) => snapStates[`${si}-${ii}`] === "no").length;
-                        const na      = items.filter((_, ii) => snapStates[`${si}-${ii}`] === "na").length;
-                        const pending = items.filter((_, ii) => !snapStates[`${si}-${ii}`]).length;
-                        const issues  = items.flatMap((item, ii) =>
-                          snapStates[`${si}-${ii}`] === "no"
-                            ? [{ text: item.text, comment: snapComments[`${si}-${ii}`], type: "no" }] : []);
-                        const observations = items.flatMap((item, ii) =>
-                          snapStates[`${si}-${ii}`] === "yes" && snapComments[`${si}-${ii}`]
-                            ? [{ text: item.text, comment: snapComments[`${si}-${ii}`] }] : []);
-                        const compliantItems = items.flatMap((item, ii) =>
-                          snapStates[`${si}-${ii}`] === "yes" && !snapComments[`${si}-${ii}`]
-                            ? [{ text: item.text }] : []);
-                        const isPSTTab = ["pstSetup", "pstMaintenance", "clinician", "vent"].includes(sec.id);
-                        return {
-                          label: sec.label, ref: sec.ref, yes, no, na, pending, total: items.length,
-                          issues, observations, compliantItems,
-                          tabComment: isPSTTab ? (snapTabComments[sec.id] || null) : null,
-                          globalId:   isPSTTab ? (snapTabPatientInfo[sec.id]?.globalId || null) : null,
-                          currentRx:  isPSTTab ? (snapTabPatientInfo[sec.id]?.currentRx || null) : null,
-                        };
-                      });
-                      setReportLines(lines);
-                      setView("report");
-                      setShowVisits(false);
-                    }} style={{ padding: "6px 14px", fontSize: 12, background: T.blue600, color: T.white, border: "none", borderRadius: 7, cursor: "pointer", fontWeight: 600, fontFamily: "inherit" }}>
+                    <button onClick={() => openPdfSnapshot(s)} style={{ padding: "6px 14px", fontSize: 12, background: T.blue600, color: T.white, border: "none", borderRadius: 7, cursor: "pointer", fontWeight: 600, fontFamily: "inherit" }}>
                       Regenerate
                     </button>
                     <button onClick={() => { if (window.confirm("Remove this PDF record?")) { deletePdfSnapshot(s.id); setPdfHistory(loadPdfHistory()); }}} aria-label="Remove PDF record" style={{ padding: "6px 10px", fontSize: 12, background: T.errorBg, color: T.error, border: `1px solid ${T.errorBorder}`, borderRadius: 7, cursor: "pointer", fontFamily: "inherit" }}>✕</button>
@@ -6777,10 +6781,26 @@ function SurveyPrepApp() {
       )}
 
       {/* REPORT VIEW */}
-      {view === "report" && answeredCount > 0 && (
+      {(isSnapshotView || (view === "report" && answeredCount > 0)) && (
         <div style={{ maxWidth: WIDTH_REPORT, margin: "0 auto", padding: "24px 28px 80px" }}>
 
-          {/* Screen-only toolbar */}
+          {/* Screen-only toolbar. A snapshot only offers printing: the other
+              actions all export or link the open visit. */}
+          {isSnapshotView ? (
+            <div className="no-print" style={{ marginBottom: 18 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 10 }}>
+                <div style={{ fontSize: 18, fontWeight: 700 }}>Survey Prep Report — PDF History</div>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <button onClick={goChecklist} style={btnOutline}>← Back to current visit</button>
+                  <button onClick={() => printOverview(reportMeta)} style={btnPrimary}>Print / Save as PDF</button>
+                </div>
+              </div>
+              <div role="note" style={{ background: T.blue50, border: `1px solid ${T.blueBorder}`, borderRadius: T.radius, padding: "9px 13px", fontSize: 12.5, color: T.gray700, marginTop: 12 }}>
+                Read-only copy{pdfSnapshot.generatedAt ? ` of the report generated ${new Date(pdfSnapshot.generatedAt).toLocaleString("en-US", { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" })}` : ""}. Your current visit has not been changed.
+                {" "}PDF History doesn't store OP 541 / 541T answers, so those sections and their issues aren't included here.
+              </div>
+            </div>
+          ) : (
           <div className="no-print" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 18, flexWrap: "wrap", gap: 10 }}>
             <div style={{ fontSize: 18, fontWeight: 700 }}>Survey Prep Report</div>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -6796,8 +6816,9 @@ function SurveyPrepApp() {
               </button>
             </div>
           </div>
+          )}
 
-          {checklistLink && (
+          {!isSnapshotView && checklistLink && (
             <div className="no-print" style={{ background: T.blue50, border: `1px solid #c5d9ef`, borderRadius: T.radiusCard, padding: "14px 16px", marginBottom: 20 }}>
               <div style={{ fontSize: 13, fontWeight: 700, color: T.blue600, marginBottom: 8 }}>Follow-Up Checklist Link</div>
               <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
@@ -6822,31 +6843,31 @@ function SurveyPrepApp() {
             <tbody>
               <tr>
                 <td style={{ padding: "7px 14px", fontSize: 13, color: T.gray700, borderRight: `1px solid ${T.blueBorder}`, borderBottom: `1px solid ${T.blueBorder}`, background: T.blue50, width: "50%" }}>
-                  <span style={{ color: T.gray500, fontSize: 11, display: "block", marginBottom: 1 }}>Location {meta.lawson ? `(Lawson # ${meta.lawson})` : ""}</span>
-                  <strong style={{ color: T.blue800 }}>{meta.location || "—"}</strong>
+                  <span style={{ color: T.gray500, fontSize: 11, display: "block", marginBottom: 1 }}>Location {reportMeta.lawson ? `(Lawson # ${reportMeta.lawson})` : ""}</span>
+                  <strong style={{ color: T.blue800 }}>{reportMeta.location || "—"}</strong>
                 </td>
                 <td style={{ padding: "7px 14px", fontSize: 13, color: T.gray700, borderBottom: `1px solid ${T.blueBorder}`, background: T.blue50 }}>
                   <span style={{ color: T.gray500, fontSize: 11, display: "block", marginBottom: 1 }}>City / State</span>
-                  <strong style={{ color: T.blue800 }}>{meta.city || "—"}</strong>
+                  <strong style={{ color: T.blue800 }}>{reportMeta.city || "—"}</strong>
                 </td>
               </tr>
               <tr>
                 <td style={{ padding: "7px 14px", fontSize: 13, color: T.gray700, borderRight: `1px solid ${T.blueBorder}`, background: T.blue50 }}>
                   <span style={{ color: T.gray500, fontSize: 11, display: "block", marginBottom: 1 }}>Accreditation Specialist</span>
-                  <strong style={{ color: T.blue800 }}>{meta.specialist || "—"}</strong>
+                  <strong style={{ color: T.blue800 }}>{reportMeta.specialist || "—"}</strong>
                 </td>
                 <td style={{ padding: "7px 14px", fontSize: 13, color: T.gray700, background: T.blue50 }}>
                   <span style={{ color: T.gray500, fontSize: 11, display: "block", marginBottom: 1 }}>Visit Date</span>
-                  <strong style={{ color: T.blue800 }}>{meta.date || "—"}</strong>
+                  <strong style={{ color: T.blue800 }}>{reportMeta.date || "—"}</strong>
                 </td>
               </tr>
-              {(meta.followUpDate || meta.followUpTime) && (
+              {(reportMeta.followUpDate || reportMeta.followUpTime) && (
                 <tr>
                   <td colSpan={2} style={{ padding: "7px 14px", fontSize: 13, background: T.warningBg, borderTop: `1px solid ${T.blueBorder}` }}>
                     <span style={{ color: T.warning, fontSize: 11, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.06em", display: "block", marginBottom: 1 }}>Follow-Up Teams Call Scheduled</span>
                     <strong style={{ color: T.ink, fontSize: 14 }}>
-                      {meta.followUpDate ? new Date(meta.followUpDate + "T00:00:00").toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric", year: "numeric" }) : "—"}
-                      {meta.followUpTime ? ` · ${formatFollowUpTime(meta.followUpTime)}` : ""}
+                      {reportMeta.followUpDate ? new Date(reportMeta.followUpDate + "T00:00:00").toLocaleDateString("en-US", { weekday: "long", month: "long", day: "numeric", year: "numeric" }) : "—"}
+                      {reportMeta.followUpTime ? ` · ${formatFollowUpTime(reportMeta.followUpTime)}` : ""}
                     </strong>
                   </td>
                 </tr>
@@ -6996,7 +7017,8 @@ function SurveyPrepApp() {
             <textarea
               placeholder="Add any additional notes or observations here…"
               rows={3}
-              value={additionalComments}
+              value={isSnapshotView ? (pdfSnapshot.additionalComments || "") : additionalComments}
+              readOnly={isSnapshotView}
               onChange={e => setAdditionalComments(e.target.value)}
               style={{ width: "100%", fontSize: 13, padding: "8px", border: `1px solid ${T.gray200}`, borderRadius: 4, resize: "vertical", color: T.ink, boxSizing: "border-box" }} />
           </div>

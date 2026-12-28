@@ -7,8 +7,8 @@
 const RULES = [
   // Facility postings
   [/licenses, certificates/i,                        { id: "license",   freq: "expires" }],
-  [/smoke alarms?.*(check|document)/i,               { id: "smoke",     freq: "weekly",  label: "Last smoke alarm check" }],
-  [/annual inspection of suppression/i,              { id: "suppress",  freq: "annual",  label: "Or suppression system inspection" }],
+  [/smoke alarms?.*(check|document)/i,               { id: "smoke",     freq: "weekly",  label: "Last smoke alarm check", either: true }],
+  [/annual inspection of suppression/i,              { id: "suppress",  freq: "annual",  label: "Or suppression system inspection", either: true }],
   [/emergency lighting.*monthly/i,                   { id: "lighting",  freq: "monthly", label: "Last lighting check" }],
   [/fire extinguisher.*monthly|monthly fire extinguisher/i, { id: "extCheck", freq: "monthly", label: "Last extinguisher check" }],
   [/annual fire extinguisher|extinguisher recharge/i, { id: "extCharge", freq: "annual", label: "Last recharge" }],

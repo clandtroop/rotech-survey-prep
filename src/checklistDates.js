@@ -8,7 +8,8 @@
 // `${sectionIndex}-${itemIndex}|${specId}|${slot}` — flat so that
 // mergeVisitForWrite can merge two devices' copies key by key.
 //
-// A date never answers the item. It flags, and the specialist marks Y/N.
+// Entering an outdated date marks the item N (see autoAnswer); the specialist
+// can still change the answer.
 import { toIsoDate } from "./trendData";
 
 // slots: how many dates are asked for.
@@ -36,7 +37,7 @@ export const saysOutdated = text => String(text || "").includes(OUTDATED_NOTE)
 export function dateSpecs(item) {
   return (item.dates || []).map((d, i) => {
     const spec = typeof d === "string" ? { freq: d } : d;
-    return { id: spec.id || String(i), label: spec.label || FREQ[spec.freq].label, freq: spec.freq, slots: FREQ[spec.freq].slots };
+    return { id: spec.id || String(i), label: spec.label || FREQ[spec.freq].label, freq: spec.freq, slots: FREQ[spec.freq].slots, either: !!spec.either };
   });
 }
 
@@ -91,10 +92,15 @@ export function itemDateInfo(item, itemKey, itemDates, visitDate) {
     const values = Array.from({ length: spec.slots }, (_, n) => itemDates?.[itemDateKey(itemKey, spec, n)] || "");
     return { spec, values, status: dateStatus(spec, values, visitDate) };
   });
+  // "Smoke alarm checks OR suppression inspection": one that's current is enough.
+  const either = rows.filter(r => r.spec.either);
+  if (either.some(r => r.status.level === "ok" || r.status.level === "soon"))
+    either.forEach(r => { if (r.status.outdated) r.status = { level: "ok", text: "" }; });
   const filled = rows.filter(r => r.status.level !== "none");
   return {
     rows,
     flagged: filled.some(r => r.status.level === "bad"),
+    outdated: filled.some(r => r.status.outdated),
     // "Last completed: 7/8/2025 (Overdue. Please add the most recent
     // documentation.)" — carried into reports, the
     // follow-up tracker, checklists and emails alongside the comment.
@@ -104,4 +110,25 @@ export function itemDateInfo(item, itemKey, itemDates, visitDate) {
       return `${spec.label}: ${list}${flag}`;
     }).join("; "),
   };
+}
+
+// ── Answering N for an outdated document ────────────────────────────────────
+// What the item was answered before a date marked it N, kept in itemDates so it
+// survives a reload. "off" rather than blank: a blank never overwrites another
+// device's copy when a visit is merged.
+export const autoKey = itemKey => `${itemKey}|auto`;
+export const isAutoMarked = (itemKey, itemDates) => ["yes", "pending"].includes(itemDates?.[autoKey(itemKey)]);
+
+// The answer an item should have once its dates change, and the marker to store
+// with it, or null to leave the answer alone. A date that turns out current
+// (a typo fixed, the second OP 512 date added) puts the earlier answer back,
+// unless a comment was written: then the N is the specialist's own.
+export function autoAnswer(item, itemKey, itemDates, visitDate, state, comment) {
+  const info = itemDateInfo(item, itemKey, itemDates, visitDate);
+  // A year still being typed reads as 0002, 0020, 0202.
+  if (info.rows.some(r => r.values.some(v => v && v < "2000"))) return null;
+  if (info.outdated) return state === "no" || state === "na" ? null : { state: "no", marker: state === "yes" ? "yes" : "pending" };
+  if (!isAutoMarked(itemKey, itemDates)) return null;
+  const restore = state === "no" && !String(comment || "").trim();
+  return { state: restore ? (itemDates[autoKey(itemKey)] === "yes" ? "yes" : null) : state, marker: "off" };
 }

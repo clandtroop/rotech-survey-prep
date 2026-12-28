@@ -9,7 +9,7 @@ import { describeSaveError, measureBytes, largestFields, formatBytes, findFirest
 import { importChunk, exportFailureMessage, registerServiceWorkerUpdater } from "./chunkRecovery";
 import { T, cardStyle, Icon, metaLabel, metaField, btnPrimary, btnOutline, BRAND } from "./theme";
 import { TREND_KEY, TRENDS_COLLECTION, loadTrendData, locationLabel, locationFileName } from "./trendData";
-import { itemDateKey, itemDateInfo, FREQ, OUTDATED_NOTE } from "./checklistDates";
+import { itemDateKey, itemDateInfo, autoAnswer, autoKey, isAutoMarked, FREQ, OUTDATED_NOTE } from "./checklistDates";
 import { op541DateItem } from "./op541Dates";
 import { SITE_TYPES, siteTypeOf, showsSection, TRANSFILL_SECTIONS, TRANSFILL_LOCATIONS, transfillRosterUpdate } from "./transfill";
 import { TRANSFILL_PERSONNEL_TEMPLATE_PATH, TRANSFILL_PERSONNEL_META, TRANSFILL_PERSONNEL_ITEMS, TRANSFILL_PERSONNEL_CAPACITY,
@@ -3622,7 +3622,7 @@ function AuthGate({ children }) {
 
 // Date field(s) under a recurring checklist item, with whether each is current
 // as of the visit date.
-function ItemDates({ item, state, info, onChange }) {
+function ItemDates({ item, state, auto, info, onChange }) {
   if (!info.rows.length) return null;
   const color = { bad: T.error, soon: T.warning, ok: T.success };
   return (
@@ -3639,8 +3639,11 @@ function ItemDates({ item, state, info, onChange }) {
           {status.text && <span style={{ color: color[status.level], fontWeight: 600 }}>{status.text}</span>}
         </div>
       ))}
-      {state !== "no" && info.rows.some(r => r.status.outdated) && (
-        <div style={{ fontSize: 12.5, color: T.gray700 }}>Mark N to put this outdated document on the location's follow-up list and in the emails.</div>
+      {info.outdated && (state !== "no" || auto) && (
+        <div style={{ fontSize: 12.5, color: T.gray700 }}>
+          {state === "no" ? "Marked N because the document is outdated."
+            : "This document is outdated. Mark N to put it on the location's follow-up list and in the emails."}
+        </div>
       )}
     </div>
   );
@@ -4023,7 +4026,27 @@ function SurveyPrepApp() {
   // Dates on an OP 541 / 541T question share the binders' itemDates map; the
   // question's own key ("op-12", "op541t-12") keeps them apart.
   const op541DateInfo = item => itemDateInfo(op541DateItem(item), item.key, itemDates, meta.date);
-  const setItemDate = (key, spec, slot, v) => setItemDates(p => ({ ...p, [itemDateKey(key, spec, slot)]: v }));
+  // Stores a date and, when it shows the document is outdated, answers N.
+  // setAnswer(key, value) writes to whichever answers the item belongs to.
+  const setItemDate = (item, key, state, comment, setAnswer) => (spec, slot, v) => {
+    const change = { [itemDateKey(key, spec, slot)]: v };
+    const auto = autoAnswer(item, key, { ...itemDates, ...change }, meta.date, state, comment);
+    if (auto) {
+      change[autoKey(key)] = auto.marker;
+      if (auto.state !== state) setAnswer(key, auto.state);
+    }
+    setItemDates(p => ({ ...p, ...change }));
+  };
+  // Tapping N on an item a date already marked N confirms it, where a second
+  // tap would normally clear the answer. True when that's what happened.
+  const confirmedAutoN = (key, v, state) => {
+    if (v !== "no" || state !== "no" || !isAutoMarked(key, itemDates)) return false;
+    setItemDates(p => ({ ...p, [autoKey(key)]: "off" }));
+    return true;
+  };
+  const setBinderAnswer = (key, v) => setForm(p => ({ ...p, states: { ...p.states, [key]: v } }));
+  const setOp541Answer  = (key, v) => setOp541States(p => ({ ...p, [key]: v }));
+  const setOp541tAnswer = (key, v) => setOp541tStates(p => ({ ...p, [key]: v }));
 
   function getOp541Stats() {
     let yes = 0, no = 0, na = 0, pending = 0, mismatch = 0, overdue = 0;
@@ -4151,10 +4174,11 @@ function SurveyPrepApp() {
       const wb = XLSX.read(buf, { type: "array" });
       const allSections = [];
       const skippedSheets = [];
+      const NOT_QUESTIONS = ["Formula", "Instructions"];
       let globalIdx = 0;
 
       for (const sheetName of wb.SheetNames) {
-        if (sheetName === "Formula") continue;
+        if (NOT_QUESTIONS.includes(sheetName)) continue;
 
         const ws = wb.Sheets[sheetName];
         const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: "" });
@@ -4249,7 +4273,7 @@ function SurveyPrepApp() {
       setOp541FileName(file.name);
 
       if (skippedSheets.length > 0) {
-        const parsedCount = wb.SheetNames.length - skippedSheets.length - (wb.SheetNames.includes("Formula") ? 1 : 0);
+        const parsedCount = wb.SheetNames.length - skippedSheets.length - wb.SheetNames.filter(n => NOT_QUESTIONS.includes(n)).length;
         alert(`Uploaded — parsed ${parsedCount} sheet(s) successfully.\n\nCouldn't find a "LOCATION" column header on ${skippedSheets.length} sheet(s), so they were skipped: ${skippedSheets.join(", ")}.\n\nIf that sheet should have data, check its header row matches the expected format.`);
       }
     } catch {
@@ -5965,7 +5989,12 @@ function SurveyPrepApp() {
               )}
               <div style={{ display: "flex", gap: 10, marginBottom: 16, flexWrap: "wrap" }}>
                 {[["yes", "Compliant"], ["no", "Issue"], ["na", "N/A"]].map(([v, l]) => (
-                  <button key={v} onClick={() => sec.items.forEach((_, ii) => setState(`${activeTab}-${ii}`, v))}
+                  <button key={v} onClick={() => sec.items.forEach((item, ii) => {
+                    const key = `${activeTab}-${ii}`;
+                    // "Mark all Compliant" leaves an outdated document as an issue.
+                    if (v === "yes" && itemDateInfo(item, key, itemDates, meta.date).outdated) setBinderAnswer(key, "no");
+                    else if (!confirmedAutoN(key, v, states[key])) setState(key, v);
+                  })}
                     style={{ fontSize: 13, padding: "6px 14px", border: `1.5px solid ${STATUS_COLORS[v].text}`, background: STATUS_COLORS[v].bg, color: STATUS_COLORS[v].text, borderRadius: T.radiusPill, cursor: "pointer", fontWeight: 600, fontFamily: "inherit" }}>
                     Mark all {l}
                   </button>
@@ -5994,7 +6023,7 @@ function SurveyPrepApp() {
                               {[item.policy && `Policy ${item.policy}`, item.freq].filter(Boolean).join(" · ")}
                             </div>
                           )}
-                          {state !== "na" && <ItemDates item={item} state={state} info={itemDateInfo(item, key, itemDates, meta.date)} onChange={(...a) => setItemDate(key, ...a)} />}
+                          {state !== "na" && <ItemDates item={item} state={state} info={itemDateInfo(item, key, itemDates, meta.date)} auto={isAutoMarked(key, itemDates)} onChange={setItemDate(item, key, state, comments[key], setBinderAnswer)} />}
                           {(() => {
                             const matches = getPolicyMatches(`${item.text} ${item.policy || ""}`, policyDates);
                             if (!matches.length) return null;
@@ -6015,7 +6044,7 @@ function SurveyPrepApp() {
                         </div>
                         <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
                           {["yes", "no", "na"].map(v => (
-                            <button key={v} onClick={() => setState(key, v)} aria-label={STATUS_COLORS[v].aria} aria-pressed={state === v} style={{
+                            <button key={v} onClick={() => confirmedAutoN(key, v, state) || setState(key, v)} aria-label={STATUS_COLORS[v].aria} aria-pressed={state === v} style={{
                               width: 40, height: 34, fontSize: 12.5, fontWeight: 700,
                               border: `1.5px solid ${state === v ? STATUS_COLORS[v].border : T.gray200}`,
                               background: state === v ? STATUS_COLORS[v].bg : T.white,
@@ -6189,7 +6218,7 @@ function SurveyPrepApp() {
                                       <span style={{ fontSize: 14, color: T.ink, lineHeight: 1.5 }}>{item.text}</span>
                                       {item.locComment && <div style={{ fontSize: 12, color: T.gray500, marginTop: 3 }}>{item.locComment}</div>}
                                       {isVehicleSdsItem(item.text, isVehicleSheet) && <VehicleSdsNote />}
-                                      {s !== "na" && <ItemDates item={item} state={s} info={op541DateInfo(item)} onChange={(...a) => setItemDate(item.key, ...a)} />}
+                                      {s !== "na" && <ItemDates item={item} state={s} info={op541DateInfo(item)} auto={isAutoMarked(item.key, itemDates)} onChange={setItemDate(op541DateItem(item), item.key, s, op541Comments[item.key], setOp541Answer)} />}
                                     </div>
                                     <div style={{ display: "flex", gap: 8, alignItems: "center", flexShrink: 0 }}>
                                       <span style={{
@@ -6203,7 +6232,7 @@ function SurveyPrepApp() {
                                       {mismatch && <span title="Mismatch with location self-audit" style={{ color: T.warning, fontSize: 16, fontWeight: 700 }}>⚠</span>}
                                       <div style={{ display: "flex", gap: 4 }}>
                                         {["yes", "no", "na"].map(v => (
-                                          <button key={v} onClick={() => setOp541States(p => ({ ...p, [item.key]: p[item.key] === v ? null : v }))} aria-label={STATUS_COLORS[v].aria} aria-pressed={s === v} style={{
+                                          <button key={v} onClick={() => confirmedAutoN(item.key, v, s) || setOp541States(p => ({ ...p, [item.key]: p[item.key] === v ? null : v }))} aria-label={STATUS_COLORS[v].aria} aria-pressed={s === v} style={{
                                             width: 40, height: 34, fontSize: 12.5, fontWeight: 700,
                                             border: `1.5px solid ${s === v ? STATUS_COLORS[v].border : T.gray200}`,
                                             background: s === v ? STATUS_COLORS[v].bg : T.white,
@@ -6361,7 +6390,7 @@ function SurveyPrepApp() {
                                       <span style={{ fontSize: 14, color: T.ink, lineHeight: 1.5 }}>{item.text}</span>
                                       {item.locComment && <div style={{ fontSize: 12, color: T.gray500, marginTop: 3 }}>{item.locComment}</div>}
                                       {isVehicleSdsItem(item.text, isVehicleSheet) && <VehicleSdsNote />}
-                                      {s !== "na" && <ItemDates item={item} state={s} info={op541DateInfo(item)} onChange={(...a) => setItemDate(item.key, ...a)} />}
+                                      {s !== "na" && <ItemDates item={item} state={s} info={op541DateInfo(item)} auto={isAutoMarked(item.key, itemDates)} onChange={setItemDate(op541DateItem(item), item.key, s, op541tComments[item.key], setOp541tAnswer)} />}
                                     </div>
                                     <div style={{ display: "flex", gap: 8, alignItems: "center", flexShrink: 0 }}>
                                       <span style={{
@@ -6375,7 +6404,7 @@ function SurveyPrepApp() {
                                       {mismatch && <span title="Mismatch with location self-audit" style={{ color: T.warning, fontSize: 16, fontWeight: 700 }}>⚠</span>}
                                       <div style={{ display: "flex", gap: 4 }}>
                                         {["yes", "no", "na"].map(v => (
-                                          <button key={v} onClick={() => setOp541tStates(p => ({ ...p, [item.key]: p[item.key] === v ? null : v }))} aria-label={STATUS_COLORS[v].aria} aria-pressed={s === v} style={{
+                                          <button key={v} onClick={() => confirmedAutoN(item.key, v, s) || setOp541tStates(p => ({ ...p, [item.key]: p[item.key] === v ? null : v }))} aria-label={STATUS_COLORS[v].aria} aria-pressed={s === v} style={{
                                             width: 40, height: 34, fontSize: 12.5, fontWeight: 700,
                                             border: `1.5px solid ${s === v ? STATUS_COLORS[v].border : T.gray200}`,
                                             background: s === v ? STATUS_COLORS[v].bg : T.white,

@@ -9,6 +9,8 @@ import { describeSaveError, measureBytes, largestFields, formatBytes, findFirest
 import { importChunk, exportFailureMessage, registerServiceWorkerUpdater } from "./chunkRecovery";
 import { T, cardStyle, Icon, metaLabel, metaField, btnPrimary, btnOutline, BRAND } from "./theme";
 import { TREND_KEY, TRENDS_COLLECTION, loadTrendData, locationLabel, locationFileName } from "./trendData";
+import { itemDateKey, itemDateInfo, FREQ } from "./checklistDates";
+import { SITE_TYPES, siteTypeOf, showsSection, TRANSFILL_SECTIONS, TRANSFILL_LOCATIONS } from "./transfill";
 import TrendDashboard from "./TrendDashboard";
 import ReadinessDashboard from "./ReadinessDashboard";
 import { HandHygieneCard, HandHygieneTracker } from "./HandHygiene";
@@ -76,6 +78,10 @@ const SECTION_TO_CHECKLIST_CATEGORY = {
   pstMaintenance: "PST Visits",
   clinician: "PST Visits",
   vent: "PST Visits",
+  tfSite: "Binders",
+  tfInservice: "Binders",
+  tfFacility: "Binders",
+  tfSds: "Warehouse",
 };
 // STANDING BACKUP of the location roster — the Firestore "locations"
 // collection has been found wiped twice (2026-07-10) with no attributable
@@ -411,6 +417,7 @@ const LOCATIONS_BACKUP_SNAPSHOT = [
   { lawson: "662310", name: "Medco Professionals", city: "Trinidad", state: "CO", region: "R8", areaCode: "A7", areaManager: "Joetta Bryant" },
   { lawson: "9310", name: "Valley Home Medical", city: "Vernal", state: "UT", region: "R8", areaCode: "A7", areaManager: "Joetta Bryant" },
   { lawson: "662210", name: "Don Paul Resp. Services", city: "Windsor", state: "CO", region: "R8", areaCode: "A7", areaManager: "Joetta Bryant" },
+  ...TRANSFILL_LOCATIONS,
 ];
 
 
@@ -537,7 +544,7 @@ const VISIT_ANSWER_MAPS = [
   "op541States", "op541Comments", "op541tStates", "op541tComments",
   "personnelAnswers", "personnelDates", "personnelComments",
   "jc427Answers", "jc427Dates", "jc427Comments",
-  "op541VehicleInfo", "meta", "expiredFormStatus",
+  "op541VehicleInfo", "meta", "expiredFormStatus", "itemDates",
 ];
 // Maps of tab id -> a small object (or, for tabComments, a string), so they need
 // one more level of merging than the flat answer maps above.
@@ -723,7 +730,7 @@ async function deleteVisitFromFirestore(id) {
 function buildChecklistItems(visit) {
   const items = [];
   let n = 0;
-  const { states = {}, comments = {}, op541Sections = [], op541States = {}, op541Comments = {},
+  const { states = {}, op541Sections = [], op541States = {}, op541Comments = {},
           op541tSections = [], op541tStates = {}, op541tComments = {},
           op541VehicleInfo = {},
           personnelSlots = [], personnelItems = [], personnelAnswers = {}, personnelComments = {},
@@ -731,12 +738,12 @@ function buildChecklistItems(visit) {
 
   SECTIONS.forEach((sec, si) => {
     const category = SECTION_TO_CHECKLIST_CATEGORY[sec.id];
-    if (!category) return;
+    if (!category || !showsSection(sec, visit.meta)) return;
     const subheader = category === "Binders" ? sec.label : sec.label;
     sec.items.forEach((item, ii) => {
       const key = `${si}-${ii}`;
       if (states[key] === "no") {
-        items.push({ id: `i${n++}`, category, subheader, text: item.text, comment: comments[key] || "", done: false });
+        items.push({ id: `i${n++}`, category, subheader, text: item.text, comment: commentWithDates(item, key, visit), done: false });
       }
     });
   });
@@ -828,7 +835,7 @@ function buildChecklistItems(visit) {
 function buildAfterVisitFindings(visit) {
   const out = [];
   const t = v => String(v ?? "").trim();
-  const { states = {}, comments = {}, op541Sections = [], op541States = {}, op541Comments = {},
+  const { states = {}, op541Sections = [], op541States = {}, op541Comments = {},
           op541tSections = [], op541tStates = {}, op541tComments = {},
           op541VehicleInfo = {},
           personnelSlots = [], personnelItems = [], personnelAnswers = {}, personnelComments = {},
@@ -860,13 +867,14 @@ function buildAfterVisitFindings(visit) {
   selfAudit(op541tSections, op541tStates, op541tComments, "op541t", "OP 541T");
 
   SECTIONS.forEach((sec, si) => {
+    if (!showsSection(sec, visit.meta)) return;
     const isBinder = !PATIENT_FORM_IDS.includes(sec.id);
     sec.items.forEach((item, ii) => {
       const key = `${si}-${ii}`;
       if (states[key] !== "no") return;
       out.push({
         id: `sec:${key}`, category: isBinder ? AFTER_VISIT_BINDERS : sec.label,
-        text: item.text, comment: t(comments[key]), source: isBinder ? sec.label : sec.ref,
+        text: item.text, comment: t(commentWithDates(item, key, visit)), source: isBinder ? sec.label : sec.ref,
       });
     });
   });
@@ -1643,7 +1651,7 @@ function parsePersonnelSheet(rows, sheetName) {
   return { slots, items };
 }
 
-async function writeTrendData(visitId, meta, locations, sections, states, comments, op541Sections, op541States, op541Comments, op541tSections, op541tStates, op541tComments, tabComments, personnelSlots = [], personnelItems = [], personnelAnswers = {}, personnelComments = {}, jc427Slots = [], jc427Items = [], jc427Answers = {}, jc427Dates = {}, jc427Comments = {}) {
+async function writeTrendData(visitId, meta, locations, sections, states, comments, op541Sections, op541States, op541Comments, op541tSections, op541tStates, op541tComments, tabComments, personnelSlots = [], personnelItems = [], personnelAnswers = {}, personnelComments = {}, jc427Slots = [], jc427Items = [], jc427Answers = {}, jc427Dates = {}, jc427Comments = {}, itemDates = {}) {
   try {
     // Remove any prior records for this visitId so re-saves don't duplicate
     const existing = loadTrendData().filter(r => r.visitId !== visitId);
@@ -1661,13 +1669,14 @@ async function writeTrendData(visitId, meta, locations, sections, states, commen
       areaManager: locInfo?.areaManager || "Unassigned",
     };
 
-    // Regular checklist sections
+    // Checklist binders and visit forms this visit's site type shows
     SECTIONS.forEach((sec, si) => {
+      if (!showsSection(sec, meta)) return;
       sec.items.forEach((item, ii) => {
         const key = `${si}-${ii}`;
         const s = states[key];
         if (s === "no") {
-          records.push({ ...base, section: sec.label, formRef: sec.ref, itemText: item.text, comment: comments[key] || "", visitType: "checklist" });
+          records.push({ ...base, section: sec.label, formRef: sec.ref, itemText: item.text, comment: commentWithDates(item, key, { meta, comments, itemDates }), visitType: "checklist" });
         }
       });
       // Tab-level comments for PST / PAP / Vent
@@ -2130,9 +2139,9 @@ const SECTIONS = [
     items: [
       { text: "Policy 1.1.21 Educational In-Services present" },
       { text: "OP 520 In-Service Attendance Record current" },
-      { text: 'Quarterly "Safety Matters" newsletter filed' },
-      { text: "Monthly safety meeting documentation present" },
-      { text: "Annual policy review completed and filed" },
+      { dates: ["quarterly"], text: 'Quarterly "Safety Matters" newsletter filed' },
+      { dates: ["monthly"], text: "Monthly safety meeting documentation present" },
+      { dates: ["annual"], text: "Annual policy review completed and filed" },
       { text: "Other staff education matters documented" },
     ]
   },
@@ -2140,15 +2149,15 @@ const SECTIONS = [
     id: "site", label: "Site Inspection Binder", ref: "Binder 3 · OP 840",
     items: [
       { text: "Policy 1.1.14 Inspections, Audits & Investigations present" },
-      { text: "All applicable licenses on file (pharmacy, health dept, sales tax, business, clinician, etc.)", note: "Board of Pharmacy or Dept of Health, Sales Tax, Business/Professional, County Occupational, Clinicians'" },
-      { text: "Certificate of Insurance — Property and Liability" },
+      { dates: ["expires"], text: "All applicable licenses on file (pharmacy, health dept, sales tax, business, clinician, etc.)", note: "Board of Pharmacy or Dept of Health, Sales Tax, Business/Professional, County Occupational, Clinicians'" },
+      { dates: ["expires"], text: "Certificate of Insurance — Property and Liability" },
       { text: "Policy 2.1.29 Patient Complaints"},
       { text: "OP 564 Patient Complaint Report" },
       { text: "Policy 1.1.12 Medicare Supplier Standards" },
       { text: "Policy 6.5.10 Notice of Privacy Practices" },
       { text: "Patient Information Booklet (RHI 1000) with all required sections flagged", note: "Flag: Patient Rights, Delivery/Repair, Complaint Resolution, Financial/Billing, Terms of Agreement" },
       { text: "Phone listing — business section of white pages or print Google page" },
-      { text: "OSHA 300 Logs present" },
+      { dates: [{ freq: "annual", label: "300A last completed" }], text: "OSHA 300 Logs present" },
       { text: "OP 201 Field Management Organizational Chart" },
     ]
   },
@@ -2156,29 +2165,29 @@ const SECTIONS = [
     id: "jc", label: "JC / Operations Binder", ref: "Binder 4 · OP 541 & OP 840",
     items: [
       { text: "Tab 1 — Policy 1.1.22 Performance Improvement Program" },
-      { text: "Tab 1 — Location metrics pulled from Tableau and reviewed monthly" },
-      { text: "Tab 1 — EMR reviews (20 semi-annually) and corrective actions" },
-      { text: "Tab 1 — OP 541 Location Readiness Tool completed January and July" },
-      { text: "Tab 1 — JC 427 Personnel Records Review completed January and July" },
-      { text: "Tab 1 — Quarterly Patient Perception of Care reports" },
-      { text: "Tab 1 — Annual Referral Source Perception of Care report" },
+      { dates: [{ freq: "monthly", label: "Last reviewed" }], text: "Tab 1 — Location metrics pulled from Tableau and reviewed monthly" },
+      { dates: ["semiannual"], text: "Tab 1 — EMR reviews (20 semi-annually) and corrective actions" },
+      { dates: ["semiannual"], text: "Tab 1 — OP 541 Location Readiness Tool completed January and July" },
+      { dates: ["semiannual"], text: "Tab 1 — JC 427 Personnel Records Review completed January and July" },
+      { dates: [{ freq: "quarterly", label: "Latest report" }], text: "Tab 1 — Quarterly Patient Perception of Care reports" },
+      { dates: [{ freq: "annual", label: "Latest report" }], text: "Tab 1 — Annual Referral Source Perception of Care report" },
       { text: "Tab 1 — Infection Control Targeted Surveillance Logs (OP 519)" },
-      { text: "Tab 1 — Semi-annual Infectious Disease Trending Reports (OP 542)" },
-      { text: "Tab 1 — Influenza Vaccination Data Collection (OP 752)" },
-      { text: "Tab 1 — Quarterly Don't Bug Me newsletter and OP 520 attendance record" },
+      { dates: ["semiannual"], text: "Tab 1 — Semi-annual Infectious Disease Trending Reports (OP 542)" },
+      { dates: ["annual"], text: "Tab 1 — Influenza Vaccination Data Collection (OP 752)" },
+      { dates: ["quarterly"], text: "Tab 1 — Quarterly Don't Bug Me newsletter and OP 520 attendance record" },
       { text: "Tab 1 — OP 201 Organizational Chart"}, 
       { text:  "Policy 1.1.2 Scope of Service" },
       { text: "Tab 1 — Key contact person documented on JC 436 for surveyor tracer selection" },
       { text: "Tab 2 — Emergency Preparedness: Policy 2.2.2" },
-      { text:  "OP 525 Emergency Preparedness Plan" },
+      { dates: ["annual"], text: "OP 525 Emergency Preparedness Plan" },
       { text: "OP 857- Emergency documentation & recovery (AS - APPLICABLE - IF PLAN ACTIVATED)" },
-      { text: "Tab 2 — Fire Prevention: Policy 2.4.13, RM 1240" },
-      { text: "Tab 2 — FDA 001 Equipment Maintenance Log — smoke alarm checks (weekly)" },
-      { text: "Tab 2 — FDA 001 — monthly emergency lighting / exit sign checks (as applicable)" },
+      { dates: [{ freq: "asNeeded", label: "RM 1240 last updated" }], text: "Tab 2 — Fire Prevention: Policy 2.4.13, RM 1240" },
+      { dates: ["weekly"], text: "Tab 2 — FDA 001 Equipment Maintenance Log — smoke alarm checks (weekly)" },
+      { dates: ["monthly"], text: "Tab 2 — FDA 001 — monthly emergency lighting / exit sign checks (as applicable)" },
       { text: "Tab 3 — Incidents: Policy 2.4.1, OP 518, RM 1202, copies of all incidents" },
       { text: "Tab 4 — Complaints: Policy 2.1.29, OP 522, OP 564, OP 566, copies of all complaints" },
-      { text: "Tab 5 — Policy 2.2.1, Facility Safety Inspection OP 512 (Jan & July) with fire drill record" },
-      { text: "Tab 5 — Policy 2.2.4 and maintenance/calibration docs for all instrumentation", note: "Self-calibrating analyzer FDA 025, O2 analyzer FDA 003, annual calibration records" },
+      { dates: [{ id: "op512", freq: "semiannual", label: "OP 512 — two most recent" }, { id: "drill", freq: "annual", label: "Fire drill" }], text: "Tab 5 — Policy 2.2.1, Facility Safety Inspection OP 512 (Jan & July) with fire drill record" },
+      { dates: [{ id: "fda025", freq: "weekly", label: "FDA 025 check" }, { id: "cal", freq: "annual", label: "Annual calibration" }], text: "Tab 5 — Policy 2.2.4 and maintenance/calibration docs for all instrumentation", note: "Self-calibrating analyzer FDA 025, O2 analyzer FDA 003, annual calibration records" },
     ]
   },
   {
@@ -2315,7 +2324,9 @@ const SECTIONS = [
       { text: "Testing equipment cleaned prior to placing back into bag or vehicle; gloves must be worn when using Madawipes.", note: "Gloves must be worn when using any Mada product. Clean analyzer, flow pen, circuit tester, stethoscope, pulse ox, and tablet before placing in bag or vehicle." },
       { text: "Used hand gel upon completion of home visit." },
     ]
-  }
+  },
+  // Last on purpose — see the ordering note in transfill.js.
+  ...TRANSFILL_SECTIONS,
 ];
 
 // The checklist tab rail runs SECTIONS first, then these fixed extras. Named
@@ -2340,7 +2351,42 @@ const REFERENCE_TABS = [TAB.policy, TAB.trends, TAB.followUp, TAB.roster, TAB.re
 // separately in the binder picker and carry Global ID / Current RX.
 const PATIENT_FORM_IDS = ["pstSetup", "pstMaintenance", "clinician", "vent"];
 // Group headings for the binder dropdown, in the order they're listed.
-const TAB_GROUPS = ["Checklist Binders", "Patient Visit Forms", "Self-Audits & Personnel", "Reference"];
+const TAB_GROUPS = ["Checklist Binders", "Transfill Binders", "Patient Visit Forms", "Self-Audits & Personnel", "Reference"];
+
+// An item's captured dates followed by the specialist's comment — what every
+// report, export and email shows for a finding.
+function commentWithDates(item, key, { meta, comments, itemDates }) {
+  return [itemDateInfo(item, key, itemDates, meta?.date).text, comments?.[key]].filter(Boolean).join(" — ");
+}
+
+// One report line per binder / visit form the visit's site type shows.
+function buildSectionLines({ meta, states = {}, comments = {}, itemDates = {}, tabComments = {}, tabPatientInfo = {} }) {
+  return SECTIONS.flatMap((sec, si) => {
+    if (!showsSection(sec, meta)) return [];
+    const line = { label: sec.label, ref: sec.ref, yes: 0, no: 0, na: 0, pending: 0, total: sec.items.length, issues: [], observations: [], compliantItems: [] };
+    sec.items.forEach((item, ii) => {
+      const key = `${si}-${ii}`;
+      const s = states[key];
+      if (s === "na") { line.na++; return; }
+      if (s !== "yes" && s !== "no") { line.pending++; return; }
+      line[s]++;
+      const dates = itemDateInfo(item, key, itemDates, meta?.date);
+      const comment = commentWithDates(item, key, { meta, comments, itemDates });
+      if (s === "no") line.issues.push({ text: item.text, comment, type: "no" });
+      // Marked compliant, but its date says otherwise: worth reading, so it
+      // goes with the observations rather than in the compact compliant list.
+      else if (comments[key] || dates.flagged) line.observations.push({ text: item.text, comment });
+      else line.compliantItems.push({ text: dates.text ? `${item.text} (${dates.text})` : item.text });
+    });
+    const isPatientForm = PATIENT_FORM_IDS.includes(sec.id);
+    return [{
+      ...line,
+      tabComment: isPatientForm ? (tabComments[sec.id] || null) : null,
+      globalId:   isPatientForm ? (tabPatientInfo[sec.id]?.globalId || null) : null,
+      currentRx:  isPatientForm ? (tabPatientInfo[sec.id]?.currentRx || null) : null,
+    }];
+  });
+}
 
 function initStates() {
   const s = {}, c = {};
@@ -3024,12 +3070,12 @@ function LocationRoster({ locations, onReload }) {
   }, [showChanges]);
 
   const filtered = query.trim()
-    ? locations.filter(l => [l.lawson, l.name, l.city, l.state, l.region, l.areaManager].some(v => (v || "").toLowerCase().includes(query.toLowerCase())))
+    ? locations.filter(l => [l.lawson, l.name, l.city, l.state, l.region, l.areaManager, l.siteType].some(v => (v || "").toLowerCase().includes(query.toLowerCase())))
     : locations;
   const sorted = [...filtered].sort((a, b) => (a.region + a.areaCode + a.city).localeCompare(b.region + b.areaCode + b.city));
 
   function startEdit(loc) { setEditingLawson(loc.lawson); setDraft({ ...loc }); }
-  function startNew() { setEditingLawson("new"); setDraft({ lawson: "", name: "", city: "", state: "", region: "", areaCode: "", areaManager: "", hco: "" }); }
+  function startNew() { setEditingLawson("new"); setDraft({ lawson: "", name: "", city: "", state: "", region: "", areaCode: "", areaManager: "", hco: "", siteType: "regular" }); }
   function cancelEdit() { setEditingLawson(null); setDraft(null); }
 
   async function saveEdit() {
@@ -3056,6 +3102,36 @@ function LocationRoster({ locations, onReload }) {
     await deleteDoc(ref);
     await logAudit("locations", lawson, "delete", existing.exists() ? existing.data() : null, null);
     await onReload();
+  }
+
+  // Adds the transfill sites the live roster doesn't have yet. Narrower than
+  // "Restore from backup", which would overwrite every location with the
+  // backup's copy and undo edits made since. A site already on the roster only
+  // gets its type set.
+  const needsTransfill = live => !live || !live.siteType;
+  const transfillsToAdd = locations.length === 0 ? [] : TRANSFILL_LOCATIONS.filter(t => needsTransfill(locations.find(l => String(l.lawson) === t.lawson)));
+  const [addingTransfills, setAddingTransfills] = useState(false);
+  async function addTransfills() {
+    if (!window.confirm(`Add ${transfillsToAdd.length} transfill location${transfillsToAdd.length !== 1 ? "s" : ""} to the roster? Nothing already there is replaced.`)) return;
+    setAddingTransfills(true);
+    try {
+      // Read fresh, so an edit made on another device isn't overwritten.
+      const snap = await getDocs(collection(db, "locations"));
+      const live = new Map(snap.docs.map(d => [d.id, d.data()]));
+      const changes = TRANSFILL_LOCATIONS.filter(t => needsTransfill(live.get(t.lawson)))
+        .map(t => ({ before: live.get(t.lawson), after: live.has(t.lawson) ? { ...live.get(t.lawson), siteType: "transfill" } : t }));
+      const batch = writeBatch(db);
+      changes.forEach(c => batch.set(doc(db, "locations", c.after.lawson), c.after));
+      await batch.commit();
+      await Promise.all(changes.map(c => logAudit("locations", c.after.lawson, c.before ? "update" : "create", c.before, c.after)));
+      await onReload();
+      alert(`${changes.length} transfill location${changes.length !== 1 ? "s" : ""} added.`);
+    } catch (err) {
+      console.error("Adding transfills failed", err);
+      alert("Couldn't add the transfill locations. Check your internet connection and try again.");
+    } finally {
+      setAddingTransfills(false);
+    }
   }
 
   const [restoring, setRestoring] = useState(false);
@@ -3087,6 +3163,11 @@ function LocationRoster({ locations, onReload }) {
           </div>
         </div>
         <div style={{ display: "flex", gap: 8 }}>
+          {isAdmin && transfillsToAdd.length > 0 && (
+            <button onClick={addTransfills} disabled={addingTransfills} style={{ padding: "7px 14px", fontSize: 12, background: T.success, color: "#fff", border: "none", borderRadius: 6, cursor: "pointer", fontWeight: 600, opacity: addingTransfills ? 0.7 : 1 }}>
+              {addingTransfills ? "Adding…" : `Add ${transfillsToAdd.length} transfill location${transfillsToAdd.length !== 1 ? "s" : ""}`}
+            </button>
+          )}
           {isAdmin && (
             <button onClick={restoreFromBackup} disabled={restoring} title={`Restore all ${LOCATIONS_BACKUP_SNAPSHOT.length} locations from the standing backup`} style={{ padding: "7px 14px", fontSize: 12, background: "#fff", color: T.warning, border: `1px solid ${T.warning}`, borderRadius: 6, cursor: "pointer", fontWeight: 600, opacity: restoring ? 0.7 : 1 }}>
               {restoring ? "Restoring…" : "Restore from backup"}
@@ -3146,6 +3227,12 @@ function LocationRoster({ locations, onReload }) {
                 <input value={draft[k]} disabled={k === "lawson" && editingLawson !== "new"} onChange={e => setDraft(d => ({ ...d, [k]: e.target.value }))} style={inputStyle} />
               </div>
             ))}
+            <div>
+              <label htmlFor="roster-siteType" style={{ display: "block", fontSize: 11, color: T.gray600, marginBottom: 3 }}>Location Type</label>
+              <select id="roster-siteType" value={draft.siteType || "regular"} onChange={e => setDraft(d => ({ ...d, siteType: e.target.value }))} style={inputStyle}>
+                {SITE_TYPES.map(t => <option key={t.id} value={t.id}>{t.label}</option>)}
+              </select>
+            </div>
           </div>
           <div style={{ display: "flex", gap: 8 }}>
             <button onClick={saveEdit} disabled={saving} style={{ padding: "6px 14px", fontSize: 12, background: BRAND, color: "#fff", border: "none", borderRadius: 5, cursor: "pointer", fontWeight: 600 }}>{saving ? "Saving…" : "Save"}</button>
@@ -3162,7 +3249,7 @@ function LocationRoster({ locations, onReload }) {
         {sorted.map((l, i) => (
           <div key={l.lawson} style={{ display: "grid", gridTemplateColumns: "90px 1fr 140px 70px 70px 1fr 90px", padding: "8px 14px", fontSize: 13, alignItems: "center", background: i % 2 === 0 ? "#fff" : T.gray50, borderTop: "1px solid #f0f0f0" }}>
             <div style={{ fontFamily: "monospace", fontSize: 12 }}>{l.lawson}</div>
-            <div>{l.name}</div>
+            <div>{l.name}{(l.siteType === "transfill" || l.siteType === "both") && <span style={{ background: T.blue50, color: T.blue600, borderRadius: T.radiusPill, padding: "1px 8px", fontSize: 11, fontWeight: 600, marginLeft: 8 }}>{l.siteType === "both" ? "Regular + Transfill" : "Transfill"}</span>}</div>
             <div>{l.city}, {l.state}</div>
             <div>{l.region}</div>
             <div>{l.areaCode}</div>
@@ -3799,6 +3886,29 @@ function AuthGate({ children }) {
   return children;
 }
 
+// Date field(s) under a recurring checklist item, with whether each is current
+// as of the visit date.
+function ItemDates({ item, info, onChange }) {
+  if (!info.rows.length) return null;
+  const color = { bad: T.error, soon: T.warning, ok: T.success };
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 8 }}>
+      {info.rows.map(({ spec, values, status }) => (
+        <div key={spec.id} style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 8, fontSize: 12.5, color: T.gray600 }}>
+          <span style={{ background: T.gray100, color: T.gray600, borderRadius: T.radiusPill, padding: "2px 9px", fontSize: 11.5, fontWeight: 600 }}>{FREQ[spec.freq].pill}</span>
+          <span>{spec.label}</span>
+          {values.map((v, n) => (
+            <input key={n} type="date" value={v} onChange={e => onChange(spec, n, e.target.value)}
+              aria-label={`${item.text} — ${spec.label}${values.length > 1 ? ` (${n + 1} of ${values.length})` : ""}`}
+              style={{ fontSize: 13, padding: "4px 8px", border: `1px solid ${T.gray300}`, borderRadius: T.radius, fontFamily: "inherit", color: T.ink, background: T.white }} />
+          ))}
+          {status.text && <span style={{ color: color[status.level], fontWeight: 600 }}>{status.text}</span>}
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function SurveyPrepApp() {
   const draft = loadDraft();
 
@@ -3814,6 +3924,9 @@ function SurveyPrepApp() {
     }).catch(() => {});
   }, []);
   useEffect(() => { reloadLocations(); }, [reloadLocations]);
+  // Transfills see no patients, so they'd sit in the Hand Hygiene tracker as
+  // "no data" forever and drag down its coverage numbers.
+  const patientLocations = useMemo(() => locations.filter(l => l.siteType !== "transfill"), [locations]);
   const rosterByLawson = useMemo(() => new Map(locations.map(l => [String(l.lawson), l])), [locations]);
 
   // "Sync my saved visits" on the Hand Hygiene tab: (re)writes the hand
@@ -3853,6 +3966,8 @@ function SurveyPrepApp() {
     if (draft?.states) return { states: draft.states, comments: draft.comments ?? {} };
     return initStates();
   });
+  // Dates captured on recurring checklist items (see checklistDates.js).
+  const [itemDates, setItemDates] = useState(() => draft?.itemDates ?? {});
   // Landing screen after auth. The dashboard is the entry point for a fresh
   // session, but someone resuming a visit in progress wants the checklist —
   // making them click through a summary of work they're mid-way through is a
@@ -4143,7 +4258,7 @@ function SurveyPrepApp() {
   // wiping (see handleOp541Upload/handleOp541tUpload).
   useEffect(() => {
     saveDraft({
-      meta, states, comments,
+      meta, states, comments, itemDates,
       op541Sections, op541States, op541Comments, op541FileName, op541VehicleInfo,
       op541tSections, op541tStates, op541tComments, op541tFileName,
       personnelSlots, personnelItems, personnelAnswers, personnelDates, personnelComments, personnelSheetNames,
@@ -4152,7 +4267,7 @@ function SurveyPrepApp() {
       expiredFormStatus,
     });
     setSavedAt(new Date().toISOString());
-  }, [meta, states, comments,
+  }, [meta, states, comments, itemDates,
       op541Sections, op541States, op541Comments, op541FileName, op541VehicleInfo,
       op541tSections, op541tStates, op541tComments, op541tFileName,
       personnelSlots, personnelItems, personnelAnswers, personnelDates, personnelComments, personnelSheetNames,
@@ -4161,12 +4276,13 @@ function SurveyPrepApp() {
       expiredFormStatus]);
 
   function getSectionStats(si) {
-    let yes = 0, no = 0, na = 0, pending = 0;
-    SECTIONS[si].items.forEach((_, ii) => {
+    let yes = 0, no = 0, na = 0, pending = 0, overdue = 0;
+    SECTIONS[si].items.forEach((item, ii) => {
       const s = states[`${si}-${ii}`];
+      if (s !== "na" && itemDateInfo(item, `${si}-${ii}`, itemDates, meta.date).flagged) overdue++;
       if (s === "yes") yes++; else if (s === "no") no++; else if (s === "na") na++; else pending++;
     });
-    return { yes, no, na, pending, total: SECTIONS[si].items.length };
+    return { yes, no, na, pending, overdue, total: SECTIONS[si].items.length };
   }
 
   function getOp541Stats() {
@@ -4213,31 +4329,7 @@ function SurveyPrepApp() {
     // the question is about expired product.
     const expiredForm = (tab, item) => isExpiredProductsItem(item.text)
       ? (formStatus[expiredFormKey(tab, item.key)] || "pending") : null;
-    const data = SECTIONS.map((sec, si) => {
-      const stats = getSectionStats(si);
-      const issues = sec.items.flatMap((item, ii) => {
-        const key = `${si}-${ii}`;
-        if (states[key] === "no") return [{ text: item.text, comment: comments[key], type: "no" }];
-        return [];
-      });
-      const observations = sec.items.flatMap((item, ii) => {
-        const key = `${si}-${ii}`;
-        if (states[key] === "yes" && comments[key]) return [{ text: item.text, comment: comments[key] }];
-        return [];
-      });
-      const compliantItems = sec.items.flatMap((item, ii) => {
-        const key = `${si}-${ii}`;
-        if (states[key] === "yes" && !comments[key]) return [{ text: item.text }];
-        return [];
-      });
-      const isPSTTab = ["pstSetup", "pstMaintenance", "clinician", "vent"].includes(sec.id);
-      return {
-        label: sec.label, ref: sec.ref, ...stats, issues, observations, compliantItems,
-        tabComment: isPSTTab ? (tabComments[sec.id] || null) : null,
-        globalId:   isPSTTab ? (tabPatientInfo[sec.id]?.globalId || null) : null,
-        currentRx:  isPSTTab ? (tabPatientInfo[sec.id]?.currentRx || null) : null,
-      };
-    });
+    const data = buildSectionLines({ meta, states, comments, itemDates, tabComments, tabPatientInfo });
 
     op541Sections.forEach(sec => {
       const vInfo = op541VehicleInfo[sec.sheetLabel] || {};
@@ -4768,6 +4860,7 @@ function SurveyPrepApp() {
     const b = initStates();
     setMeta({ lawson: "", location: "", city: "", specialist: auth.currentUser?.displayName || "", date: new Date().toLocaleDateString("en-US"), followUpDate: "", followUpTime: "" });
     setForm(b);
+    setItemDates({});
     setOp541Sections([]); setOp541States({}); setOp541Comments({}); setOp541FileName(""); setOp541VehicleInfo({}); setOp541BufferBytes(null);
     setOp541tSections([]); setOp541tStates({}); setOp541tComments({}); setOp541tFileName(""); setOp541tBufferBytes(null);
     setPersonnelSlots([]); setPersonnelItems([]); setPersonnelAnswers({}); setPersonnelDates({}); setPersonnelComments({}); setPersonnelSheetNames([]);
@@ -4794,7 +4887,7 @@ function SurveyPrepApp() {
       id,
       label: `${meta.location || "Unknown Location"} — ${meta.date}`,
       savedAt: new Date().toISOString(),
-      meta, states, comments,
+      meta, states, comments, itemDates,
       op541Sections, op541States, op541Comments, op541FileName, op541VehicleInfo,
       op541tSections, op541tStates, op541tComments, op541tFileName,
       personnelSlots, personnelItems, personnelAnswers, personnelDates, personnelComments, personnelSheetNames,
@@ -4878,7 +4971,7 @@ function SurveyPrepApp() {
     }
     if (!window.confirm("Mark this visit as finalized? This will record it in your trend data.\n\nYou can re-finalize after making changes to update the trend entry.")) return;
     try {
-      await writeTrendData(currentVisitId, meta, locations, SECTIONS, states, comments, op541Sections, op541States, op541Comments, op541tSections, op541tStates, op541tComments, tabComments, personnelSlots, personnelItems, personnelAnswers, personnelComments, jc427Slots, jc427Items, jc427Answers, jc427Dates, jc427Comments);
+      await writeTrendData(currentVisitId, meta, locations, SECTIONS, states, comments, op541Sections, op541States, op541Comments, op541tSections, op541tStates, op541tComments, tabComments, personnelSlots, personnelItems, personnelAnswers, personnelComments, jc427Slots, jc427Items, jc427Answers, jc427Dates, jc427Comments, itemDates);
       await writeHandHygiene(buildVisitPayload(currentVisitId), SECTIONS, rosterByLawson).catch(err => console.warn("Hand hygiene sync failed", err));
       setVisitFinalized(true);
       alert("Visit finalized and recorded in trend data.");
@@ -4888,7 +4981,7 @@ function SurveyPrepApp() {
   }
 
   function checklistVisitData() {
-    return { meta, states, comments, op541Sections, op541States, op541Comments, op541tSections, op541tStates, op541tComments, op541VehicleInfo, personnelSlots, personnelItems, personnelAnswers, personnelComments, jc427Slots, jc427Items, jc427Answers, jc427Dates, jc427Comments };
+    return { meta, states, comments, itemDates, op541Sections, op541States, op541Comments, op541tSections, op541tStates, op541tComments, op541VehicleInfo, personnelSlots, personnelItems, personnelAnswers, personnelComments, jc427Slots, jc427Items, jc427Answers, jc427Dates, jc427Comments };
   }
 
   // Resolves once the attempt is over (an error has already been alerted), so
@@ -4936,6 +5029,7 @@ function SurveyPrepApp() {
     setChecklistLink("");
     setMeta(visit.meta ?? {});
     setForm({ states: visit.states ?? {}, comments: visit.comments ?? {} });
+    setItemDates(visit.itemDates ?? {});
     setOp541Sections(visit.op541Sections ?? []);
     setOp541States(visit.op541States ?? {});
     setOp541Comments(visit.op541Comments ?? {});
@@ -5004,12 +5098,13 @@ function SurveyPrepApp() {
     // Each tab becomes one Excel sheet. Only tabs that have at least one "no" appear.
     const tabGroups = [];
 
-    // Regular checklist sections
+    // Checklist binders and visit forms this visit's site type shows
     SECTIONS.forEach((sec, si) => {
+      if (!showsSection(sec, meta)) return;
       const issues = sec.items.flatMap((item, ii) => {
         const key = `${si}-${ii}`;
         if (states[key] === "no")
-          return [{ text: item.text, comment: comments[key] || "", rowKey: `sec:${key}` }];
+          return [{ text: item.text, comment: commentWithDates(item, key, { meta, comments, itemDates }), rowKey: `sec:${key}` }];
         return [];
       });
       if (issues.length > 0) tabGroups.push({ label: sec.label, ref: sec.ref, issues });
@@ -5293,7 +5388,7 @@ function SurveyPrepApp() {
       specialist: meta.specialist || "",
       date: meta.date || "",
       generatedAt: new Date().toISOString(),
-      meta, states, comments, tabComments, tabPatientInfo, additionalComments, op541VehicleInfo,
+      meta, states, comments, itemDates, tabComments, tabPatientInfo, additionalComments, op541VehicleInfo,
     };
     savePdfSnapshot(snapshot);
     setPdfHistory(loadPdfHistory());
@@ -5328,7 +5423,23 @@ function SurveyPrepApp() {
   const op541Stats  = getOp541Stats();
   const op541tStats = getOp541tStats();
 
-  const sectionTotals = SECTIONS.reduce((a, _, si) => {
+  // What this visit's site type shows. Answers in a binder the type hides are
+  // kept on the visit but left out of every count, report and export.
+  const visibleSections = SECTIONS.filter(s => showsSection(s, meta));
+  const hiddenAnswers = SECTIONS.reduce((n, s, si) =>
+    showsSection(s, meta) ? n : n + s.items.filter((_, ii) => states[`${si}-${ii}`]).length, 0);
+  const isTransfillOnly = siteTypeOf(meta) === "transfill";
+  // An uploaded self-audit always keeps its tab, whatever the type says.
+  const showOp541  = !isTransfillOnly || op541Sections.length > 0;
+  const showOp541t = siteTypeOf(meta) !== "regular" || op541tSections.length > 0;
+  const firstTab = SECTIONS.findIndex(s => showsSection(s, meta));
+  const isTabHidden = idx => idx < SECTIONS.length ? !showsSection(SECTIONS[idx], meta)
+    : idx === TAB.op541 ? !showOp541 : idx === TAB.op541t ? !showOp541t : false;
+  const activeTabHidden = isTabHidden(activeTab);
+  useEffect(() => { if (activeTabHidden) setActiveTab(firstTab); }, [activeTabHidden, firstTab]);
+
+  const sectionTotals = SECTIONS.reduce((a, sec, si) => {
+    if (!showsSection(sec, meta)) return a;
     const s = getSectionStats(si);
     return { yes: a.yes + s.yes, no: a.no + s.no, pending: a.pending + s.pending };
   }, { yes: 0, no: 0, pending: 0 });
@@ -5348,7 +5459,7 @@ function SurveyPrepApp() {
   function goChecklist() {
     // Bounce off the read-only reference tabs so "Checklist" always lands on
     // something the specialist can actually fill in.
-    if (REFERENCE_TABS.includes(activeTab)) setActiveTab(0);
+    if (REFERENCE_TABS.includes(activeTab)) setActiveTab(firstTab);
     setView("form");
     window.scrollTo({ top: 0 });
   }
@@ -5436,12 +5547,8 @@ function SurveyPrepApp() {
   // where the only work done was marking uploaded self-audit rows N/A still
   // has a report worth showing.
   const answeredCount = allStats.yes + allStats.no
-    + SECTIONS.reduce((a, _, si) => a + getSectionStats(si).na, 0)
+    + SECTIONS.reduce((a, s, si) => showsSection(s, meta) ? a + getSectionStats(si).na : a, 0)
     + op541Stats.na + op541tStats.na;
-
-  // Only the OP 541 sheet's own mismatches — this is what the card prints, so
-  // the highlight and the number have to agree. 541T has its own count.
-  const op541Mismatches = op541Stats.mismatch;
 
   // A section where every item is N/A — usually the "Mark All N/A" bulk toggle
   // on a sheet that doesn't apply to this location — has nothing to report, so
@@ -5469,7 +5576,7 @@ function SurveyPrepApp() {
   // Inputs for the After Visit Email, built only while the Emails tab is shown.
   function afterVisitEmailProps() {
     const findings = buildAfterVisitFindings({
-      states, comments, op541Sections, op541States, op541Comments,
+      meta, states, comments, itemDates, op541Sections, op541States, op541Comments,
       op541tSections, op541tStates, op541tComments, op541VehicleInfo,
       personnelSlots, personnelItems, personnelAnswers, personnelComments,
       jc427Slots, jc427Items, jc427Answers, jc427Dates, jc427Comments,
@@ -5534,9 +5641,10 @@ function SurveyPrepApp() {
       const st = getSectionStats(i);
       return {
         idx: i, label: s.label, progress: st,
-        group: PATIENT_FORM_IDS.includes(s.id) ? "Patient Visit Forms" : "Checklist Binders",
+        group: s.transfill ? "Transfill Binders" : PATIENT_FORM_IDS.includes(s.id) ? "Patient Visit Forms" : "Checklist Binders",
         badges: [
           ...(st.no > 0 ? [tabBadge("no", T.errorBg, T.error, st.no)] : []),
+          ...(st.overdue > 0 ? [tabBadge("od", T.warningBg, T.warning, `⏰ ${st.overdue}`)] : []),
           ...doneBadge(st, "ok"),
         ],
       };
@@ -5578,7 +5686,7 @@ function SurveyPrepApp() {
     { idx: TAB.roster,   label: "Location Roster",  progress: null, badges: [], group: "Reference" },
     { idx: TAB.readiness, label: "Location Readiness", progress: null, badges: [], group: "Reference" },
     { idx: TAB.handHygiene, label: "Hand Hygiene", progress: null, badges: [], group: "Reference" },
-  ];
+  ].filter(t => !isTabHidden(t.idx));
 
   const tabQuery = tabSearch.trim().toLowerCase();
   const visibleTabs = tabQuery ? tabDefs.filter(t => t.label.toLowerCase().includes(tabQuery)) : tabDefs;
@@ -5710,30 +5818,7 @@ function SurveyPrepApp() {
                       if (s.additionalComments !== undefined) setAdditionalComments(s.additionalComments);
                       if (s.op541VehicleInfo) setOp541VehicleInfo(s.op541VehicleInfo);
                       // Build reportLines directly from snapshot so report isn't blank
-                      const lines = SECTIONS.map((sec, si) => {
-                        const items = sec.items || [];
-                        const yes     = items.filter((_, ii) => snapStates[`${si}-${ii}`] === "yes").length;
-                        const no      = items.filter((_, ii) => snapStates[`${si}-${ii}`] === "no").length;
-                        const na      = items.filter((_, ii) => snapStates[`${si}-${ii}`] === "na").length;
-                        const pending = items.filter((_, ii) => !snapStates[`${si}-${ii}`]).length;
-                        const issues  = items.flatMap((item, ii) =>
-                          snapStates[`${si}-${ii}`] === "no"
-                            ? [{ text: item.text, comment: snapComments[`${si}-${ii}`], type: "no" }] : []);
-                        const observations = items.flatMap((item, ii) =>
-                          snapStates[`${si}-${ii}`] === "yes" && snapComments[`${si}-${ii}`]
-                            ? [{ text: item.text, comment: snapComments[`${si}-${ii}`] }] : []);
-                        const compliantItems = items.flatMap((item, ii) =>
-                          snapStates[`${si}-${ii}`] === "yes" && !snapComments[`${si}-${ii}`]
-                            ? [{ text: item.text }] : []);
-                        const isPSTTab = ["pstSetup", "pstMaintenance", "clinician", "vent"].includes(sec.id);
-                        return {
-                          label: sec.label, ref: sec.ref, yes, no, na, pending, total: items.length,
-                          issues, observations, compliantItems,
-                          tabComment: isPSTTab ? (snapTabComments[sec.id] || null) : null,
-                          globalId:   isPSTTab ? (snapTabPatientInfo[sec.id]?.globalId || null) : null,
-                          currentRx:  isPSTTab ? (snapTabPatientInfo[sec.id]?.currentRx || null) : null,
-                        };
-                      });
+                      const lines = buildSectionLines(s);
                       setReportLines(lines);
                       setView("report");
                       setShowVisits(false);
@@ -5826,7 +5911,7 @@ function SurveyPrepApp() {
               spreads to fill instead of leaving empty column gaps. */}
           <div style={{ display: "flex", flexWrap: "wrap", gap: 16 }}>
             {[
-              { accent: T.blue600, titleColor: T.blue600,  icon: "clipboard-list", title: MODULE_LABEL,           desc: `${SECTIONS.length} binders / visit forms · Morning Meeting through Ventilator Visit`, stat: `${allStats.pending} items pending`,                                    cta: "Continue Assessment", onClick: goChecklist },
+              { accent: T.blue600, titleColor: T.blue600,  icon: "clipboard-list", title: MODULE_LABEL,           desc: isTransfillOnly ? `${visibleSections.length} transfill binders · OP 840T` : `${visibleSections.length} binders / visit forms · Morning Meeting through ${visibleSections.at(-1).transfill ? "Transfill SDS" : "Ventilator Visit"}`, stat: `${allStats.pending} items pending`,                                    cta: "Continue Assessment", onClick: goChecklist },
               { accent: T.success, titleColor: T.success,  icon: "file-text",      title: "Survey Prep Report",   desc: "Generate the visit summary, PDF export, and follow-up checklist link",              stat: `${allStats.no} issues found so far`,                                   cta: "View Report",         onClick: goReport },
               { accent: T.warning, titleColor: T.warning,  icon: "trending-up",    title: "Issue Trend Analysis", desc: "Company-wide recurring issues, top locations, and monthly trend",                   stat: "Across all finalized visits",                                          cta: "View Trends",         onClick: () => goTab(TAB.trends) },
               { accent: T.teal,    titleColor: T.tealDeep, icon: "book-open",      title: "Policy Dates",         desc: "Reference revision dates for policies cited in the checklist",                      stat: `${Object.keys(policyDates).length} policies on file`,                  cta: "View Policy Dates",   onClick: () => goTab(TAB.policy) },
@@ -5838,7 +5923,10 @@ function SurveyPrepApp() {
               { accent: T.blue700, titleColor: T.blue700,  icon: "mail",           title: "Site Circuit",         desc: "Email leadership one consolidated schedule of the month's virtual and onsite visits", stat: "Built from Team Planner site visits",                                  cta: "Open Site Circuit",   onClick: goCircuit },
               // Mismatches are the highest-signal thing in the app, so this card
               // goes amber and shouts the count the moment there is one.
-              { accent: op541Mismatches > 0 ? T.warning : T.error, titleColor: op541Mismatches > 0 ? T.warning : T.error, icon: "git-compare", title: "OP 541 Self-Audit", desc: "Compares the location's uploaded self-audit against your on-site findings", stat: op541FileName ? `${op541Stats.mismatch} mismatches flagged` : "No self-audit uploaded yet", alert: op541Mismatches > 0, cta: "View Self-Audit", onClick: () => goTab(TAB.op541) },
+              ...[
+                ...(showOp541  ? [["OP 541 Self-Audit",  op541FileName,  op541Stats.mismatch,  TAB.op541]]   : []),
+                ...(showOp541t ? [["OP 541T Self-Audit", op541tFileName, op541tStats.mismatch, TAB.op541t]] : []),
+              ].map(([title, fileName, mismatch, tab]) => ({ accent: mismatch > 0 ? T.warning : T.error, titleColor: mismatch > 0 ? T.warning : T.error, icon: "git-compare", title, desc: "Compares the location's uploaded self-audit against your on-site findings", stat: fileName ? `${mismatch} mismatches flagged` : "No self-audit uploaded yet", alert: mismatch > 0, cta: "View Self-Audit", onClick: () => goTab(tab) })),
             ].map(c => (
               <div key={c.title} style={{ ...cardStyle(c.accent), flex: "1 1 260px" }}>
                 <div style={{ padding: 20 }}>
@@ -5895,7 +5983,7 @@ function SurveyPrepApp() {
                   <select id="meta-lawson" value={meta.lawson} onChange={e => {
                       const lw = e.target.value;
                       const info = findLocation(lw, locations);
-                      setMeta(p => ({ ...p, lawson: lw, location: info ? info.name : p.location, city: info ? `${info.city}, ${info.state}` : p.city }));
+                      setMeta(p => ({ ...p, lawson: lw, location: info ? info.name : p.location, city: info ? `${info.city}, ${info.state}` : p.city, siteType: info ? (info.siteType || "regular") : p.siteType }));
                     }}
                     style={metaField}>
                     <option value="">— Select Lawson # —</option>
@@ -5903,13 +5991,24 @@ function SurveyPrepApp() {
                       <optgroup key={region} label={region}>
                         {locations.filter(l => l.region === region).map(l => (
                           <option key={l.lawson} value={l.lawson}>
-                            {l.lawson} — {l.name}, {l.city} {l.state} ({l.areaCode})
+                            {l.lawson} — {l.name}, {l.city} {l.state} ({l.areaCode}){l.siteType === "transfill" ? " · Transfill" : ""}
                           </option>
                         ))}
                       </optgroup>
                     ))}
                     <option value="other">Other / Not Listed</option>
                   </select>
+                </div>
+                <div>
+                  <label htmlFor="meta-siteType" style={metaLabel}>Location Type</label>
+                  <select id="meta-siteType" value={siteTypeOf(meta)} onChange={e => setMeta(p => ({ ...p, siteType: e.target.value }))} style={metaField}>
+                    {SITE_TYPES.map(t => <option key={t.id} value={t.id}>{t.label}</option>)}
+                  </select>
+                  {hiddenAnswers > 0 && (
+                    <div role="status" style={{ fontSize: 12, color: T.warning, marginTop: 5, lineHeight: 1.4 }}>
+                      {hiddenAnswers} answered item{hiddenAnswers !== 1 ? "s are" : " is"} in binders this type hides. Kept on the visit, but left out of the report.
+                    </div>
+                  )}
                 </div>
                 {[["location", "Location Name"], ["city", "City / State"], ["date", "Visit Date"]].map(([k, label]) => (
                   <div key={k}>
@@ -6193,8 +6292,11 @@ function SurveyPrepApp() {
               {sec.items.map((item, ii) => {
                 const key = `${activeTab}-${ii}`;
                 const state = states[key];
+                const setDate = (spec, slot, v) => setItemDates(p => ({ ...p, [itemDateKey(key, spec, slot)]: v }));
                 return (
-                  <div key={ii} style={{
+                  <div key={ii}>
+                  {item.group && <div style={{ fontSize: 13, fontWeight: 700, color: T.blue600, textTransform: "uppercase", letterSpacing: "0.05em", margin: ii ? "22px 0 8px" : "0 0 8px" }}>{item.group}</div>}
+                  <div style={{
                     display: "flex", gap: 14, padding: "12px 14px", marginBottom: 8, borderRadius: 10,
                     border: `1px solid ${state === "no" ? T.errorBorder : state === "yes" ? T.successBorder : T.gray200}`,
                     background: state === "no" ? "#fffafa" : state === "yes" ? "#f9fff9" : T.white,
@@ -6205,8 +6307,14 @@ function SurveyPrepApp() {
                         <div style={{ flex: 1 }}>
                           <div style={{ fontSize: 15, lineHeight: 1.55, color: T.ink }}>{item.text}</div>
                           {item.note && <div style={{ fontSize: 13, color: T.gray500, marginTop: 4, lineHeight: 1.5 }}>{item.note}</div>}
+                          {(item.policy || item.freq) && (
+                            <div style={{ fontSize: 12.5, color: T.gray500, marginTop: 4 }}>
+                              {[item.policy && `Policy ${item.policy}`, item.freq].filter(Boolean).join(" · ")}
+                            </div>
+                          )}
+                          {state !== "na" && <ItemDates item={item} info={itemDateInfo(item, key, itemDates, meta.date)} onChange={setDate} />}
                           {(() => {
-                            const matches = getPolicyMatches(item.text, policyDates);
+                            const matches = getPolicyMatches(`${item.text} ${item.policy || ""}`, policyDates);
                             if (!matches.length) return null;
                             return (
                               <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginTop: 6 }}>
@@ -6239,10 +6347,11 @@ function SurveyPrepApp() {
                         <textarea
                           placeholder={state === "no" ? "Describe the issue and required corrective action…" : "Add observation or note (optional)…"}
                           aria-label={state === "no" ? "Issue description" : "Observation note"}
-                          value={comments[key]} onChange={e => setComment(key, e.target.value)} rows={2}
+                          value={comments[key] || ""} onChange={e => setComment(key, e.target.value)} rows={2}
                           style={{ marginTop: 10, width: "60%", minWidth: 260, fontSize: 13.5, padding: "8px 10px", border: `1.5px solid ${state === "no" ? T.errorBorder : T.successBorder}`, borderRadius: T.radius, resize: "vertical", color: T.ink, background: T.white, boxSizing: "border-box", display: "block", fontFamily: "inherit" }} />
                       )}
                     </div>
+                  </div>
                   </div>
                 );
               })}
@@ -6724,7 +6833,7 @@ function SurveyPrepApp() {
           {isRosterTab && <LocationRoster locations={locations} onReload={reloadLocations} />}
 
           {isReadinessTab && <ReadinessDashboard />}
-          {isHandHygieneTab && <HandHygieneTracker locations={locations} onSyncMine={syncMyHandHygiene} specialistName={meta.specialist || auth.currentUser?.displayName || ""} />}
+          {isHandHygieneTab && <HandHygieneTracker locations={patientLocations} onSyncMine={syncMyHandHygiene} specialistName={meta.specialist || auth.currentUser?.displayName || ""} />}
         </div>
       )}
 
@@ -6822,7 +6931,7 @@ function SurveyPrepApp() {
             <tbody>
               <tr>
                 <td style={{ padding: "7px 14px", fontSize: 13, color: T.gray700, borderRight: `1px solid ${T.blueBorder}`, borderBottom: `1px solid ${T.blueBorder}`, background: T.blue50, width: "50%" }}>
-                  <span style={{ color: T.gray500, fontSize: 11, display: "block", marginBottom: 1 }}>Location {meta.lawson ? `(Lawson # ${meta.lawson})` : ""}</span>
+                  <span style={{ color: T.gray500, fontSize: 11, display: "block", marginBottom: 1 }}>Location {meta.lawson ? `(Lawson # ${meta.lawson})` : ""}{siteTypeOf(meta) === "regular" ? "" : isTransfillOnly ? " · Transfill" : " · Regular + Transfill"}</span>
                   <strong style={{ color: T.blue800 }}>{meta.location || "—"}</strong>
                 </td>
                 <td style={{ padding: "7px 14px", fontSize: 13, color: T.gray700, borderBottom: `1px solid ${T.blueBorder}`, background: T.blue50 }}>

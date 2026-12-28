@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { T, cardStyle, Icon, metaLabel, metaField, btnPrimary, btnOutline } from "./theme";
+import { siteTypeOf } from "./transfill";
 import {
   clean, esc, paragraphsHtml, infoGridHtml, signatureHtml, EmailOutputCard,
   findingText, TextBlock, FindingRow, CustomRow, AddCustomButton, PickerCategory, AddCategoryRow,
@@ -151,7 +152,15 @@ const defaultPriorSessions = n =>
   `${n} item${n === 1 ? "" : "s"} from our earlier sessions this week ${n === 1 ? "is" : "are"} still outstanding. ` +
   "Please keep working through those alongside the items above.";
 
+// Which binder guide the location organizes against. Transfills have their own.
+function binderGuideName(meta) {
+  const type = siteTypeOf(meta);
+  return type === "transfill" ? "OP 840T Transfill Location Binder Guide"
+    : type === "both" ? "OP 840 and OP 840T Location Binder Guides" : "OP 840 Location Binder Guide";
+}
+
 function defaultTexts(meta, d, followUpDisplay) {
+  const guide = binderGuideName(meta);
   const { attach } = d;
   const virtual = d.visitType === "virtual";
   const isLast = !virtual || d.session >= d.sessionCount;
@@ -162,12 +171,12 @@ function defaultTexts(meta, d, followUpDisplay) {
     ? "The Warehouse Organization Guide is attached as well."
     : `I have ${attach.reports ? "also " : ""}attached the Warehouse Organization Guide.`;
   const binderRefs = attach.reports && attach.binderGuide
-    ? "Please refer to the attached Survey Prep Report for specific findings and corrections needed, and use the OP 840 Location Binder Guide as a reference when organizing your binders."
+    ? `Please refer to the attached Survey Prep Report for specific findings and corrections needed, and use the ${guide} as a reference when organizing your binders.`
     : attach.reports
       ? "Please refer to the attached Survey Prep Report for specific findings and corrections needed."
       : attach.binderGuide
-        ? "Please use the attached OP 840 Location Binder Guide as a reference when organizing your binders."
-        : "Please review each binder against OP 840 and correct the missing items prior to our Follow-Up Call.";
+        ? `Please use the attached ${guide} as a reference when organizing your binders.`
+        : `Please review each binder against the ${guide} and correct the missing items prior to our Follow-Up Call.`;
   // A virtual prep visit is the same prep work delivered over a week of calls,
   // so only the wording that would be untrue changes — "our visit" when there
   // are four of them, a report that is still being added to, and a call banner
@@ -184,7 +193,7 @@ function defaultTexts(meta, d, followUpDisplay) {
     reports: virtual && !isLast
       ? "Attached you will find the Survey Prep Report as it stands after today's session. Please ensure that it is thoroughly reviewed and that corrective action is taken on every area of non-compliance."
       : `Attached you will find the Survey Prep Report completed during our ${virtual ? "virtual visits" : "visit"}. Please ensure that it is thoroughly reviewed and that corrective action is taken on every area of non-compliance prior to our Follow-Up Call.`,
-    binderGuide: `I have ${attach.reports ? "also " : ""}attached the OP 840 Location Binder Guide for reference as you organize your binders.`,
+    binderGuide: `I have ${attach.reports ? "also " : ""}attached the ${guide} for reference as you organize your binders.`,
     warehouseGuide: `${warehouseLead} Please review this with your team and ensure you are utilizing your space efficiently while remaining compliant with the standards outlined.`,
     priorityIntro: "The following items require your immediate attention and should be treated as top priorities:",
     binders: `Each binder reviewed has missing items. ${binderRefs}`,
@@ -461,6 +470,8 @@ function ChecklistNotice({ checklist, onOpenChecklist, compact }) {
 export default function AfterVisitEmail({ visit, draft, setDraft, signature, setSignature, checklist, totals, onOpenChecklist, onOpenDashboard }) {
   // place: "City, ST (Lawson)", worked out by the app from the roster.
   const { meta = {}, place = "", findings = [], followUpDisplay = "", hasVisit } = visit;
+  // Transfills have no patient visits, so the PST & Clinician reminder never applies.
+  const canRemindClinicians = siteTypeOf(meta) !== "transfill";
   const d = normalizeDraft(draft);
   const b = activeBucket(d);
   const virtual = d.visitType === "virtual";
@@ -482,7 +493,7 @@ export default function AfterVisitEmail({ visit, draft, setDraft, signature, set
   const checklistUrl = checklist && (checklist.status === "exists" || checklist.status === "stale") ? checklist.url : "";
   const session = {
     virtual, number: d.session, count: d.sessionCount, name: SESSIONS[d.session - 1] || "",
-    date: b.date, priorCount, clinicianReminder: virtual && d.clinicianReminder,
+    date: b.date, priorCount, clinicianReminder: virtual && canRemindClinicians && d.clinicianReminder,
   };
   const html = buildEmailHtml({ meta, blocks, txt, attach: d.attach, signature, totals, checklistUrl, session });
   const listedCount = countListed(blocks);
@@ -763,7 +774,7 @@ export default function AfterVisitEmail({ visit, draft, setDraft, signature, set
           {ATTACHMENTS.map(a => (
             <label key={a.key} style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13.5, color: T.ink, cursor: "pointer" }}>
               <input type="checkbox" checked={!!d.attach[a.key]} onChange={e => setAttach(a.key, e.target.checked)} style={{ ...checkbox, marginTop: 0 }} />
-              {a.label}
+              {a.key === "binderGuide" ? binderGuideName(meta) : a.label}
             </label>
           ))}
         </div>
@@ -771,7 +782,7 @@ export default function AfterVisitEmail({ visit, draft, setDraft, signature, set
           The opening paragraphs and the Binders paragraph mention only what's ticked. Attach the files to the Outlook message yourself.
         </div>
 
-        {virtual && (
+        {virtual && canRemindClinicians && (
           <label style={{ display: "flex", gap: 8, alignItems: "flex-start", fontSize: 13.5, color: T.ink, cursor: "pointer", marginBottom: 16 }}>
             <input type="checkbox" checked={d.clinicianReminder} style={checkbox}
               onChange={e => update(x => ({ ...x, clinicianReminder: e.target.checked }))} />
@@ -827,12 +838,12 @@ export default function AfterVisitEmail({ visit, draft, setDraft, signature, set
           <div style={{ display: "flex", flexDirection: "column", gap: 14, marginTop: 12 }}>
             {[
               ["reports", "Survey Prep Report paragraph", d.attach.reports],
-              ["binderGuide", "OP 840 Location Binder Guide paragraph", d.attach.binderGuide],
+              ["binderGuide", `${binderGuideName(meta)} paragraph`, d.attach.binderGuide],
               ["warehouseGuide", "Warehouse Organization Guide paragraph", d.attach.warehouseGuide],
               ["priorityIntro", "Priorities lead-in", blocks.length > 0],
               ["priorSessions", "Earlier sessions note", virtual && priorCount > 0],
               ["checklistNote", "Follow-Up Checklist note", !!checklistUrl],
-              ["clinicianReminder", "PST & Clinician reminder", virtual && d.clinicianReminder],
+              ["clinicianReminder", "PST & Clinician reminder", virtual && canRemindClinicians && d.clinicianReminder],
               ["encouragement", "Encouragement", true],
               ["followupNote", "Follow-up call note", !!clean(txt("followup"))],
               ["closing", "Closing", true],

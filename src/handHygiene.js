@@ -13,6 +13,7 @@
 // visit) rather than read out of inProgressVisits, because firestore.rules
 // keeps each specialist's visits private to them — the tracker has to see
 // everyone's data for every location.
+import { showsSection } from "./transfill";
 import * as XLSX from "xlsx";
 import { db, auth } from "./firebase";
 import { doc, setDoc, deleteDoc, getDocs, collection } from "firebase/firestore";
@@ -155,6 +156,8 @@ export function observationsFromVisit(visit, sections, rosterByLawson) {
   const out = [];
   HH_FORM_IDS.forEach(formId => {
     const card = cards[formId] || {};
+    // A transfill visit hides the patient forms, so leftover answers don't count.
+    if (!showsSection(sections.find(s => s.id === formId), visit.meta)) return;
     if (!tabObserved(sections, formId, states, card)) return;
     const derived = deriveHH(sections, formId, states);
     const hh = card.hhOverride || derived;

@@ -1,8 +1,9 @@
 import { useState } from "react";
 import { T, cardStyle, Icon, metaLabel, metaField, btnPrimary, btnOutline } from "./theme";
 import { siteTypeOf } from "./transfill";
+import { saysOutdated } from "./checklistDates";
 import {
-  clean, esc, paragraphsHtml, infoGridHtml, signatureHtml, EmailOutputCard,
+  clean, esc, paragraphsHtml, outdatedBoxHtml, infoGridHtml, signatureHtml, EmailOutputCard,
   findingText, TextBlock, FindingRow, CustomRow, AddCustomButton, PickerCategory, AddCategoryRow,
   linkBtn, smallBtn, checkbox,
 } from "./emailKit";
@@ -137,6 +138,7 @@ function normalizeDraft(raw) {
 const bucketKeyOf = d => (d.visitType === "virtual" ? String(d.session) : ONSITE);
 const activeBucket = d => d.buckets[bucketKeyOf(d)];
 
+const isOutdated = f => saysOutdated(findingText(f));
 const itemText = (f, b) => (Object.prototype.hasOwnProperty.call(b.edits, f.id) ? b.edits[f.id] : findingText(f));
 
 // "the Glen Burnie team" rather than "the Rotech team": most locations share a
@@ -159,7 +161,7 @@ function binderGuideName(meta) {
     : type === "both" ? "OP 840 and OP 840T Location Binder Guides" : "OP 840 Location Binder Guide";
 }
 
-function defaultTexts(meta, d, followUpDisplay) {
+function defaultTexts(meta, d, followUpDisplay, bindersOutdated) {
   const guide = binderGuideName(meta);
   const { attach } = d;
   const virtual = d.visitType === "virtual";
@@ -196,7 +198,8 @@ function defaultTexts(meta, d, followUpDisplay) {
     binderGuide: `I have ${attach.reports ? "also " : ""}attached the ${guide} for reference as you organize your binders.`,
     warehouseGuide: `${warehouseLead} Please review this with your team and ensure you are utilizing your space efficiently while remaining compliant with the standards outlined.`,
     priorityIntro: "The following items require your immediate attention and should be treated as top priorities:",
-    binders: `Each binder reviewed has missing items. ${binderRefs}`,
+    outdated: "Some of the documents we reviewed are outdated. Please add the most recent documentation for each one and have it ready to show me during our Follow-Up Call.",
+    binders: `Each binder reviewed has missing ${bindersOutdated ? "or outdated items. Please add the most recent documentation wherever a document is out of date." : "items."} ${binderRefs}`,
     checklistNote: "Use this checklist to mark items off as you correct them before our Follow-Up Call.",
     clinicianReminder: "Your PST and Clinician visits are the location's responsibility. If they have not been completed yet, please get them scheduled and completed — they need to be done before your survey window opens.",
     encouragement: "I know this is a lot to work through, and I have full confidence in your team's ability to get these items corrected. Addressing these findings proactively is what separates a well-prepared location from one that is caught off guard — and you have the opportunity to be in a great position before your survey.",
@@ -265,7 +268,7 @@ function priorSessionCount(d, findings, txt) {
 // The After Visit Email template, with every style inlined so it survives the
 // paste into Outlook. Section order and colours follow the template exactly.
 
-function buildEmailHtml({ meta, blocks, txt, attach, signature, totals, checklistUrl, session }) {
+function buildEmailHtml({ meta, blocks, txt, attach, signature, totals, checklistUrl, session, anyOutdated }) {
   const P = html => `<p style="font-size:14.5px;color:#24303d;margin:0 0 16px;">${html}</p>`;
   const paras = text => paragraphsHtml(text).map(P).join("");
   const lawson = clean(meta.lawson);
@@ -321,6 +324,8 @@ function buildEmailHtml({ meta, blocks, txt, attach, signature, totals, checklis
     <div style="padding:18px 20px 20px;">${blocks.map((b, i) => blockHtml(b, i === blocks.length - 1)).join("")}</div>
   </div>` : "";
 
+  const outdatedHtml = anyOutdated ? outdatedBoxHtml(txt("outdated")) : "";
+
   // Nothing is verified corrected until the follow-up call, so everything the
   // earlier sessions raised is still outstanding — said once, as a count, so
   // this email stays the current session's action list rather than the week's.
@@ -341,7 +346,7 @@ function buildEmailHtml({ meta, blocks, txt, attach, signature, totals, checklis
   // Without a follow-up banner between them, the encouragement and closing
   // share one card so the stack has no orphaned borders.
   const encouragement = `
-  <div style="background:#ffffff;border:1px solid #dde3ea;border-radius:${followup ? "8px" : "8px 8px 0 0"};padding:24px 28px 8px;${blocks.length || checklistHtml || priorHtml || clinicianHtml ? "" : "margin-top:20px;"}">
+  <div style="background:#ffffff;border:1px solid #dde3ea;border-radius:${followup ? "8px" : "8px 8px 0 0"};padding:24px 28px 8px;${blocks.length || outdatedHtml || checklistHtml || priorHtml || clinicianHtml ? "" : "margin-top:20px;"}">
     ${paras(txt("encouragement"))}
     ${followup ? "" : paras(txt("closing"))}
   </div>`;
@@ -372,6 +377,7 @@ function buildEmailHtml({ meta, blocks, txt, attach, signature, totals, checklis
   </div>
   ${totalsHtml}
   ${priority}
+  ${outdatedHtml}
   ${priorHtml}
   ${checklistHtml}
   ${clinicianHtml}
@@ -481,7 +487,7 @@ export default function AfterVisitEmail({ visit, draft, setDraft, signature, set
   // The earlier sessions' count depends on their picks, which need the Binders
   // paragraph text to resolve — so the defaults are read once without it, the
   // count is taken, and only then does the prior-sessions line get its number.
-  const baseDefaults = defaultTexts(meta, d, followUpDisplay);
+  const baseDefaults = defaultTexts(meta, d, followUpDisplay, findings.some(f => f.category === BINDERS && isOutdated(f)));
   const priorCount = priorSessionCount(d, findings, k => (has(d.text, k) ? d.text[k] : baseDefaults[k]));
   const defaults = { ...baseDefaults, priorSessions: defaultPriorSessions(priorCount) };
   const txt = k => (has(d.text, k) ? d.text[k] : defaults[k]);
@@ -490,12 +496,14 @@ export default function AfterVisitEmail({ visit, draft, setDraft, signature, set
   const typedCategory = virtual && d.session === TYPED_SESSION + 1 ? SESSIONS[TYPED_SESSION] : null;
   const categories = groupCategories(findings, b, typedCategory ? [typedCategory] : []);
   const blocks = buildBlocks(categories, b, txt);
+  // Any outdated document on the visit, ticked or not: the attached report lists them all.
+  const anyOutdated = findings.some(isOutdated);
   const checklistUrl = checklist && (checklist.status === "exists" || checklist.status === "stale") ? checklist.url : "";
   const session = {
     virtual, number: d.session, count: d.sessionCount, name: SESSIONS[d.session - 1] || "",
     date: b.date, priorCount, clinicianReminder: virtual && canRemindClinicians && d.clinicianReminder,
   };
-  const html = buildEmailHtml({ meta, blocks, txt, attach: d.attach, signature, totals, checklistUrl, session });
+  const html = buildEmailHtml({ meta, blocks, txt, attach: d.attach, signature, totals, checklistUrl, session, anyOutdated });
   const listedCount = countListed(blocks);
 
   const [collapsed, setCollapsed] = useState({});
@@ -841,6 +849,7 @@ export default function AfterVisitEmail({ visit, draft, setDraft, signature, set
               ["binderGuide", `${binderGuideName(meta)} paragraph`, d.attach.binderGuide],
               ["warehouseGuide", "Warehouse Organization Guide paragraph", d.attach.warehouseGuide],
               ["priorityIntro", "Priorities lead-in", blocks.length > 0],
+              ["outdated", "Outdated documents note", anyOutdated],
               ["priorSessions", "Earlier sessions note", virtual && priorCount > 0],
               ["checklistNote", "Follow-Up Checklist note", !!checklistUrl],
               ["clinicianReminder", "PST & Clinician reminder", virtual && canRemindClinicians && d.clinicianReminder],

@@ -1,0 +1,97 @@
+// Dates captured against checklist items that recur (or expire), and whether
+// each one is current AS OF THE VISIT DATE — not today, so reopening an old
+// visit doesn't turn its findings overdue after the fact.
+//
+// An item opts in with `dates`: a list of frequency names, or
+// { id, label, freq } when it tracks more than one thing (OP 512 + fire drill).
+// Values live on the visit in one flat map, `itemDates`, keyed
+// `${sectionIndex}-${itemIndex}|${specId}|${slot}` — flat so that
+// mergeVisitForWrite can merge two devices' copies key by key.
+//
+// A date never answers the item. It flags, and the specialist marks Y/N.
+import { toIsoDate } from "./trendData";
+
+// slots: how many dates are asked for.
+export const FREQ = {
+  weekly:     { pill: "Weekly",       label: "Last completed",      slots: 1 },
+  monthly:    { pill: "Monthly",      label: "Last completed",      slots: 1 },
+  quarterly:  { pill: "Quarterly",    label: "Last completed",      slots: 1 },
+  semiannual: { pill: "Semi-annual",  label: "Two most recent",     slots: 2 },
+  annual:     { pill: "Annual",       label: "Last completed",      slots: 1 },
+  expires:    { pill: "Keep current", label: "Earliest expiration", slots: 1 },
+  // Recorded only: no fixed interval to judge it by.
+  asNeeded:   { pill: "As needed",    label: "Last updated",        slots: 1 },
+};
+const EXPIRING_SOON_DAYS = 30;
+
+export function dateSpecs(item) {
+  return (item.dates || []).map((d, i) => {
+    const spec = typeof d === "string" ? { freq: d } : d;
+    return { id: spec.id || String(i), label: spec.label || FREQ[spec.freq].label, freq: spec.freq, slots: FREQ[spec.freq].slots };
+  });
+}
+
+export const itemDateKey = (itemKey, spec, slot) => `${itemKey}|${spec.id}|${slot}`;
+
+const dayNumber = iso => { const [y, m, d] = iso.split("-").map(Number); return Date.UTC(y, m - 1, d) / 86400000; };
+const monthNumber = iso => { const [y, m] = iso.split("-").map(Number); return y * 12 + (m - 1); };
+const showDate = iso => { const [y, m, d] = iso.split("-").map(Number); return `${m}/${d}/${y}`; };
+
+export function visitIsoDate(visitDate) {
+  return toIsoDate(visitDate) || toIsoDate(new Date());
+}
+
+// { level: "none" | "ok" | "soon" | "bad", text }
+//
+// Months and longer are counted by calendar month, so something done any day
+// in January is good through the end of the following January — which is how
+// the forms are scheduled ("completed January and July").
+export function dateStatus(spec, values, visitDate) {
+  const dates = [...new Set(values.filter(Boolean))].sort().reverse();
+  if (!dates.length) return { level: "none", text: "" };
+  const ref = visitIsoDate(visitDate);
+
+  if (spec.freq === "expires") {
+    const left = dayNumber(dates[0]) - dayNumber(ref);
+    if (left < 0) return { level: "bad", text: "Expired" };
+    if (left <= EXPIRING_SOON_DAYS) return { level: "soon", text: "Expires within 30 days" };
+    return { level: "ok", text: "Current" };
+  }
+
+  if (dates[0] > ref) return { level: "bad", text: "Date is after the visit date" };
+  const months = monthNumber(ref) - monthNumber(dates[0]);
+  const overdue = { level: "bad", text: "Overdue" };
+  const ok = { level: "ok", text: "Current" };
+  switch (spec.freq) {
+    case "weekly":    return dayNumber(ref) - dayNumber(dates[0]) > 7 ? overdue : ok;
+    case "monthly":   return months > 1 ? overdue : ok;
+    case "quarterly": return Math.floor(monthNumber(ref) / 3) - Math.floor(monthNumber(dates[0]) / 3) > 1 ? overdue : ok;
+    case "annual":    return months > 12 ? overdue : ok;
+    case "semiannual": {
+      const recent = dates.filter(d => monthNumber(ref) - monthNumber(d) <= 12).length;
+      if (recent >= 2) return ok;
+      return recent === 1 ? { level: "bad", text: "Only one in the last 12 months" } : overdue;
+    }
+    default: return { level: "ok", text: "" }; // asNeeded
+  }
+}
+
+// Everything the UI and the reports need about one item's dates.
+export function itemDateInfo(item, itemKey, itemDates, visitDate) {
+  const rows = dateSpecs(item).map(spec => {
+    const values = Array.from({ length: spec.slots }, (_, n) => itemDates?.[itemDateKey(itemKey, spec, n)] || "");
+    return { spec, values, status: dateStatus(spec, values, visitDate) };
+  });
+  const filled = rows.filter(r => r.status.level !== "none");
+  return {
+    rows,
+    flagged: filled.some(r => r.status.level === "bad"),
+    // "Last completed: 7/8/2026 (Overdue)" — carried into reports, the
+    // follow-up tracker, checklists and emails alongside the comment.
+    text: filled.map(({ spec, values, status }) => {
+      const list = values.filter(Boolean).sort().reverse().map(showDate).join(", ");
+      const flag = status.level === "bad" || status.level === "soon" ? ` (${status.text})` : "";
+      return `${spec.label}: ${list}${flag}`;
+    }).join("; "),
+  };
+}

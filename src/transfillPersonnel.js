@@ -38,43 +38,39 @@ Check ICIMs
 - Look for "Cleared for hire" or "Welcome" email - print email for employee file
 If email cannot be located in ICIMs, answer "N".`;
 
-// rows: [row on Personnel Records, row on Additional Personnel Records], as
-// Excel numbers them. `comment` is what the form already prints in that row's
+// row: the item's row on both pages, as Excel numbers it. (The blank OP 541T
+// has SE 801 only on its additional page; our template has it on both, as
+// Rotech asked, so the pages line up.) `comment` is what the form already prints in that row's
 // Comments column; the export keeps it above the specialist's own notes.
-const item = (id, category, answerType, text, rows, extra = {}) => ({
+const item = (id, category, answerType, text, row, extra = {}) => ({
   id, key: id, category, answerType, text, ...extra,
-  rowIdxBySheet: Object.fromEntries(TRANSFILL_PERSONNEL_SHEETS
-    .map((sheet, i) => [sheet, rows[i]]).filter(([, row]) => row).map(([sheet, row]) => [sheet, row - 1])),
+  rowIdxBySheet: Object.fromEntries(TRANSFILL_PERSONNEL_SHEETS.map(sheet => [sheet, row - 1])),
 });
 const file = (...a) => item(a[0], "Personnel File", "yn", ...a.slice(1));
 const fda = (...a) => item(a[0], "FDA File", "date", ...a.slice(1));
 
 export const TRANSFILL_PERSONNEL_ITEMS = [
-  file("tf_okay_to_hire", `"Okay to Hire" Email`, [10, 10], { comment: OKAY_TO_HIRE_HELP }),
-  file("tf_job_description", "Job Description", [11, 11], { note: "Print from ICIMS", comment: "Print from ICIMs" }),
-  file("tf_general_orientation", "General Orientation (HR 548)", [12, 12]),
-  file("tf_hazard_communication", "Hazard Communication Program Training Record (RM 1234)", [13, 13], { note: "With PPE Hazard Assessment (RM 1238) attached" }),
-  file("tf_mandatory_annual", "Mandatory Annual In-Services (SE 800)", [14, 14]),
-  file("tf_drivers_license", "Driver's License", [15, 15]),
-  file("tf_performance_review", "Employee Performance Review", [16, 16]),
-  file("tf_policy_acknowledgment", "Policy Acknowledgment / Computer Password Confidentiality", [17, 17], { note: "Print from ICIMS", comment: "Print from ICIMs" }),
-  item("tf_medical_certificate", "Medical File", "yn", "Medical Certificate", [19, 19], { note: "CDL only. Verify the driver has a current medical card", comment: "Verify CDL driver has current medical card" }),
-  fda("tf_fda002", "High Pressure Transfilling (FDA 002)", [21, 21]),
-  fda("tf_fda004", "Liquid Oxygen Delivery (FDA 004)", [22, 22]),
-  fda("tf_fda022", "Hand Held Analyzer (FDA 022)", [23, 23]),
-  fda("tf_fda024", "Paramagnetic Oxygen Analyzer (FDA 024)", [24, 24]),
-  fda("tf_se855", "Warehouse Equipment Cleaning (SE 855)", [25, 26], { note: "Docebo certificate and SE 855" }),
-  fda("tf_fda018", "Oxygen Safety Employee Training (FDA 018)", [26, 27]),
-  fda("tf_fda021", "Employee Orientation for Medical Oxygen Manufacturing (FDA 021)", [27, 28]),
-  fda("tf_repair_concentrator", "Repair Tech Assessment for Concentrators", [28, 29], { note: "Docebo certificate only", comment: "Docebo Certificate Only" }),
-  fda("tf_repair_poc", "Repair Tech Assessment for Portable Oxygen Concentrators", [29, 30], { note: "Docebo certificate only", comment: "Docebo Certificate Only" }),
-  fda("tf_se826", "Employee Orientation for DOT Policies (SE 826)", [30, 31], { note: "CDL drivers only" }),
+  file("tf_okay_to_hire", `"Okay to Hire" Email`, 10, { comment: OKAY_TO_HIRE_HELP }),
+  file("tf_job_description", "Job Description", 11, { note: "Print from ICIMS", comment: "Print from ICIMs" }),
+  file("tf_general_orientation", "General Orientation (HR 548)", 12),
+  file("tf_hazard_communication", "Hazard Communication Program Training Record (RM 1234)", 13, { note: "With PPE Hazard Assessment (RM 1238) attached" }),
+  file("tf_mandatory_annual", "Mandatory Annual In-Services (SE 800)", 14),
+  file("tf_drivers_license", "Driver's License", 15),
+  file("tf_performance_review", "Employee Performance Review", 16),
+  file("tf_policy_acknowledgment", "Policy Acknowledgment / Computer Password Confidentiality", 17, { note: "Print from ICIMS", comment: "Print from ICIMs" }),
+  item("tf_medical_certificate", "Medical File", "yn", "Medical Certificate", 19, { note: "CDL only. Verify the driver has a current medical card", comment: "Verify CDL driver has current medical card" }),
+  fda("tf_fda002", "High Pressure Transfilling (FDA 002)", 21),
+  fda("tf_fda004", "Liquid Oxygen Delivery (FDA 004)", 22),
+  fda("tf_fda022", "Hand Held Analyzer (FDA 022)", 23),
+  fda("tf_fda024", "Paramagnetic Oxygen Analyzer (FDA 024)", 24),
+  fda("tf_se801", "Oxygen Analyzer (SE 801)", 25, { note: "Repair Facilities Only" }),
+  fda("tf_se855", "Warehouse Equipment Cleaning (SE 855)", 26, { note: "Docebo certificate and SE 855" }),
+  fda("tf_fda018", "Oxygen Safety Employee Training (FDA 018)", 27),
+  fda("tf_fda021", "Employee Orientation for Medical Oxygen Manufacturing (FDA 021)", 28),
+  fda("tf_repair_concentrator", "Repair Tech Assessment for Concentrators", 29, { note: "Docebo certificate only", comment: "Docebo Certificate Only" }),
+  fda("tf_repair_poc", "Repair Tech Assessment for Portable Oxygen Concentrators", 30, { note: "Docebo certificate only", comment: "Docebo Certificate Only" }),
+  fda("tf_se826", "Employee Orientation for DOT Policies (SE 826)", 31, { note: "CDL drivers only" }),
 ];
-
-// The current form dropped this row from its main page but still prints it on
-// the additional page. It isn't asked, but a date saved against it on an
-// earlier visit keeps showing.
-const RETIRED_ITEM = fda("tf_se801", "Oxygen Analyzer (SE 801)", [null, 25], { note: "Repair facilities only" });
 
 // How older visits' item text (copied from the uploaded workbook) maps to the
 // ids above. They were numbered by position, and the form has since lost a
@@ -128,8 +124,7 @@ export function transfillPersonnelOf(saved) {
   // form's own printed guidance, which is not a note about anyone.
   const oldComments = Object.fromEntries(Object.entries(personnelComments || {})
     .filter(([k, v]) => !(k in guidance && clean(v) === guidance[k])));
-  const hasRetired = Object.entries(dates).some(([k, v]) => k.startsWith("tf_se801|") && !isBlank(v));
-  const items = hasRetired ? [...TRANSFILL_PERSONNEL_ITEMS, RETIRED_ITEM] : TRANSFILL_PERSONNEL_ITEMS;
+  const items = TRANSFILL_PERSONNEL_ITEMS;
   return { slots, items, answers, dates, comments: migrateJC427Comments(convert(oldComments), slots, items, answers, dates) };
 }
 

@@ -1669,6 +1669,7 @@ const JC427T_INSTRUCTIONS = [
   { title: "Policy Acknowledgment / Computer Password Confidentiality", body: "Print from ICIMS." },
   { title: "Medical Certificate (CDL only)", body: "Verify CDL driver has current medical card." },
   { title: "FDA File", body: "Enter the date only; leave it blank if it doesn't apply.\n\nOne year: High Pressure Transfilling (FDA 002), Liquid Oxygen Delivery (FDA 004), Hand Held Analyzer (FDA 022) and Paramagnetic Oxygen Analyzer (FDA 024).\nThree years, flagged in the final 12 months: everything else in the FDA File." },
+  { title: "Oxygen Analyzer (SE 801)", body: "Repair Facilities Only." },
   { title: "Repair Tech Assessments", body: "Docebo certificate only." },
 ];
 

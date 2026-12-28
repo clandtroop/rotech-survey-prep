@@ -10,7 +10,7 @@ import { importChunk, exportFailureMessage, registerServiceWorkerUpdater } from 
 import { T, cardStyle, Icon, metaLabel, metaField, btnPrimary, btnOutline, BRAND } from "./theme";
 import { TREND_KEY, TRENDS_COLLECTION, loadTrendData, locationLabel, locationFileName } from "./trendData";
 import { itemDateKey, itemDateInfo, FREQ } from "./checklistDates";
-import { SITE_TYPES, siteTypeOf, showsSection, TRANSFILL_SECTIONS, TRANSFILL_LOCATIONS } from "./transfill";
+import { SITE_TYPES, siteTypeOf, showsSection, TRANSFILL_SECTIONS, TRANSFILL_LOCATIONS, transfillRosterUpdate } from "./transfill";
 import TrendDashboard from "./TrendDashboard";
 import ReadinessDashboard from "./ReadinessDashboard";
 import { HandHygieneCard, HandHygieneTracker } from "./HandHygiene";
@@ -3104,31 +3104,33 @@ function LocationRoster({ locations, onReload }) {
     await onReload();
   }
 
-  // Adds the transfill sites the live roster doesn't have yet. Narrower than
-  // "Restore from backup", which would overwrite every location with the
-  // backup's copy and undo edits made since. A site already on the roster only
-  // gets its type set.
-  const needsTransfill = live => !live || !live.siteType;
-  const transfillsToAdd = locations.length === 0 ? [] : TRANSFILL_LOCATIONS.filter(t => needsTransfill(locations.find(l => String(l.lawson) === t.lawson)));
+  // Adds the transfill sites the live roster doesn't have yet, and gives the
+  // ones it does have their district. Narrower than "Restore from backup",
+  // which would overwrite every location with the backup's copy and undo edits
+  // made since.
+  const transfillsToSync = locations.length === 0 ? [] : TRANSFILL_LOCATIONS.filter(t => transfillRosterUpdate(t, locations.find(l => String(l.lawson) === t.lawson)));
+  const transfillsMissing = transfillsToSync.filter(t => !locations.some(l => String(l.lawson) === t.lawson)).length;
+  const transfillSyncLabel = `${transfillsMissing === transfillsToSync.length ? "Add" : transfillsMissing ? "Add / update" : "Update"} ${transfillsToSync.length} transfill location${transfillsToSync.length !== 1 ? "s" : ""}`;
   const [addingTransfills, setAddingTransfills] = useState(false);
   async function addTransfills() {
-    if (!window.confirm(`Add ${transfillsToAdd.length} transfill location${transfillsToAdd.length !== 1 ? "s" : ""} to the roster? Nothing already there is replaced.`)) return;
+    if (!window.confirm(`${transfillSyncLabel}? Transfills already on the roster only get their district, district manager and HCO #. No other location changes.`)) return;
     setAddingTransfills(true);
     try {
       // Read fresh, so an edit made on another device isn't overwritten.
       const snap = await getDocs(collection(db, "locations"));
       const live = new Map(snap.docs.map(d => [d.id, d.data()]));
-      const changes = TRANSFILL_LOCATIONS.filter(t => needsTransfill(live.get(t.lawson)))
-        .map(t => ({ before: live.get(t.lawson), after: live.has(t.lawson) ? { ...live.get(t.lawson), siteType: "transfill" } : t }));
+      const changes = TRANSFILL_LOCATIONS
+        .map(t => ({ before: live.get(t.lawson), after: transfillRosterUpdate(t, live.get(t.lawson)) }))
+        .filter(c => c.after);
       const batch = writeBatch(db);
       changes.forEach(c => batch.set(doc(db, "locations", c.after.lawson), c.after));
       await batch.commit();
       await Promise.all(changes.map(c => logAudit("locations", c.after.lawson, c.before ? "update" : "create", c.before, c.after)));
       await onReload();
-      alert(`${changes.length} transfill location${changes.length !== 1 ? "s" : ""} added.`);
+      alert(`${changes.length} transfill location${changes.length !== 1 ? "s" : ""} saved.`);
     } catch (err) {
       console.error("Adding transfills failed", err);
-      alert("Couldn't add the transfill locations. Check your internet connection and try again.");
+      alert("Couldn't save the transfill locations. Check your internet connection and try again.");
     } finally {
       setAddingTransfills(false);
     }
@@ -3163,9 +3165,9 @@ function LocationRoster({ locations, onReload }) {
           </div>
         </div>
         <div style={{ display: "flex", gap: 8 }}>
-          {isAdmin && transfillsToAdd.length > 0 && (
+          {isAdmin && transfillsToSync.length > 0 && (
             <button onClick={addTransfills} disabled={addingTransfills} style={{ padding: "7px 14px", fontSize: 12, background: T.success, color: "#fff", border: "none", borderRadius: 6, cursor: "pointer", fontWeight: 600, opacity: addingTransfills ? 0.7 : 1 }}>
-              {addingTransfills ? "Adding…" : `Add ${transfillsToAdd.length} transfill location${transfillsToAdd.length !== 1 ? "s" : ""}`}
+              {addingTransfills ? "Saving…" : transfillSyncLabel}
             </button>
           )}
           {isAdmin && (

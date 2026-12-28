@@ -138,7 +138,7 @@ const td = { fontSize: 12.5, color: T.ink, padding: "7px 10px", borderBottom: `1
 const num = { ...td, textAlign: "right", fontVariantNumeric: "tabular-nums" };
 
 // ── Report ──────────────────────────────────────────────────────────────────
-export default function JC427Report({ slots, items, answers, dates, comments, meta = {}, rootRef }) {
+export default function JC427Report({ slots, items, answers, dates, comments, meta = {}, rootRef, transfill = false }) {
   const generatedAt = useMemo(() => new Date(), [slots, items, answers, dates, comments]);
   const data = useMemo(
     () => buildJC427ReportData({ slots, items, answers, dates, comments }, generatedAt),
@@ -168,7 +168,7 @@ export default function JC427Report({ slots, items, answers, dates, comments, me
     <div ref={rootRef} style={{ fontFamily: T.font, color: T.ink, background: T.white, maxWidth: 1040, margin: "0 auto", border: `1px solid ${T.gray200}`, borderRadius: 10, overflow: "hidden", lineHeight: 1.45 }}>
       {/* Header band */}
       <div style={{ background: BRAND, color: T.white, padding: "16px 22px", ...exact }}>
-        <div style={{ fontSize: 19, fontWeight: 700, letterSpacing: "-0.01em" }}>JC 427 Personnel Records Review</div>
+        <div style={{ fontSize: 19, fontWeight: 700, letterSpacing: "-0.01em" }}>{transfill ? "Transfill Personnel Records Review (JC 427 for transfill)" : "JC 427 Personnel Records Review"}</div>
         <div style={{ fontSize: 12.5, opacity: 0.85, marginTop: 2 }}>
           Visual report · generated {generatedAt.toLocaleDateString("en-US", { month: "long", day: "numeric", year: "numeric" })}
         </div>
@@ -300,7 +300,7 @@ export default function JC427Report({ slots, items, answers, dates, comments, me
           </div>
 
           {/* ── Part 2: the full record ── */}
-          <SectionTitle sub="Every answer for every employee, grouped by category of the JC 427 form. Bars show the records that apply; N/A (including blank competency dates) is counted beside each bar instead.">
+          <SectionTitle sub="Every answer for every employee, grouped by category of the form. Bars show the records that apply; N/A (including blank competency dates) is counted beside each bar instead.">
             Results by category
           </SectionTitle>
           <Legend />
@@ -347,7 +347,7 @@ export default function JC427Report({ slots, items, answers, dates, comments, me
           </div>
           </div>
 
-          <SectionTitle breakBefore sub="Each cell is one employee's answer: Y / N / N/A, or the date on file colored by the JC 427 spreadsheet's own rules. ✎ marks a cell with a comment (hover to read it on screen; all comments are listed under Action items).">
+          <SectionTitle breakBefore sub="Each cell is one employee's answer: Y / N / N/A, or the date on file colored by the spreadsheet's own rules. ✎ marks a cell with a comment (hover to read it on screen; all comments are listed under Action items).">
             Full detail grid
           </SectionTitle>
           <Legend />
@@ -360,7 +360,9 @@ export default function JC427Report({ slots, items, answers, dates, comments, me
 
         {/* Footer: how statuses were decided */}
         <div style={{ marginTop: 26, paddingTop: 12, borderTop: `1px solid ${T.gray200}`, fontSize: 11.5, color: T.gray600 }}>
-          <strong>How dates are judged.</strong> These match the color rules in the JC 427 spreadsheet: Storage &amp; Distribution Training (FDA 019) and every competency assessment are valid for 3 years and flagged as expiring in their final 12 months; Annual N95 Mask Fit Testing is valid for 1 year. An HR-approved N95 exemption does not expire: while it applies, an older fit test date is not flagged, and once the employee is fit tested again the exemption no longer applies (a new one is needed to be exempt again). A blank date counts as N/A, per the form's "date only, blank if NA" instruction. Statuses are as of {generatedAt.toLocaleDateString("en-US")}.
+          <strong>How dates are judged.</strong> {transfill
+            ? <>High Pressure Transfilling (FDA 002), Liquid Oxygen Delivery (FDA 004), Hand Held Analyzer (FDA 022) and Paramagnetic Oxygen Analyzer (FDA 024) are valid for 1 year. Every other dated record in the FDA File is valid for 3 years and flagged as expiring in its final 12 months. A blank date means the record does not apply. Statuses are as of {generatedAt.toLocaleDateString("en-US")}.</>
+            : <>These match the color rules in the JC 427 spreadsheet: Storage &amp; Distribution Training (FDA 019) and every competency assessment are valid for 3 years and flagged as expiring in their final 12 months; Annual N95 Mask Fit Testing is valid for 1 year. An HR-approved N95 exemption does not expire: while it applies, an older fit test date is not flagged, and once the employee is fit tested again the exemption no longer applies (a new one is needed to be exempt again). A blank date counts as N/A, per the form's "date only, blank if NA" instruction. Statuses are as of {generatedAt.toLocaleDateString("en-US")}.</>}
           <div style={{ marginTop: 6, color: T.gray500 }}>Generated by Rotech Survey Prep.</div>
         </div>
       </div>
@@ -448,11 +450,11 @@ function DetailGrid({ chunk, categories, title, breakBefore }) {
 // to the system sans without breaking layout.
 // place is the "City, ST (Lawson)" label the app builds from the roster; it
 // names the file and the page title.
-export function downloadJC427ReportHtml(rootEl, meta = {}, place = "") {
+export function downloadJC427ReportHtml(rootEl, meta = {}, place = "", formName = "JC 427") {
   if (!rootEl) return false;
   const esc = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   const loc = place || meta.location || "Location";
-  const title = `JC 427 Report — ${loc}${meta.date ? ` — ${meta.date}` : ""}`;
+  const title = `${formName} Report — ${loc}${meta.date ? ` — ${meta.date}` : ""}`;
   const html = `<!doctype html>
 <html lang="en">
 <head>
@@ -484,7 +486,7 @@ ${rootEl.outerHTML}
   const a = document.createElement("a");
   const safe = s => String(s || "").replace(/[\\/:*?"<>|]/g, "").trim().replace(/\s+/g, "_");
   a.href = url;
-  a.download = `JC427_Report_${safe(loc) || "Location"}${meta.date ? `_${safe(meta.date.replace(/\//g, "-"))}` : ""}.html`;
+  a.download = `${safe(formName.replace("JC 427", "JC427"))}_Report_${safe(loc) || "Location"}${meta.date ? `_${safe(meta.date.replace(/\//g, "-"))}` : ""}.html`;
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);

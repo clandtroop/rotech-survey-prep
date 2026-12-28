@@ -6,6 +6,9 @@
 export const JC427_CATEGORY_ORDER = [
   "Onboarding Documents", "Training", "Performance Review", "Medical Record",
   "Non-Clinical Competency Assessments", "Clinical Competency Assessments",
+  // The transfill version of the form (see ./transfillPersonnel.js). No
+  // category is shared, so one list orders both.
+  "Personnel File", "Medical File", "FDA File",
 ];
 
 // ── Date rules ──────────────────────────────────────────────────────────────
@@ -33,10 +36,14 @@ export const JC427_CATEGORY_ORDER = [
 //   • The corporate form colors the exemption date red after a year (it
 //     shares the fit-test row's rule). Exemptions don't expire, so the
 //     template's exemption row follows the N95 rules below instead.
+const TRANSFILL_ANNUAL = { validDays: 365, warnDays: 0, summary: "annual; flagged once more than a year old" };
 export const JC427_DATE_RULES = {
   default:       { validDays: 1095, warnDays: 365, summary: "valid 3 years; flagged in the final 12 months" },
   n95_fit_test:  { validDays: 365,  warnDays: 0,   summary: "annual; flagged once more than a year old" },
   n95_exemption: { validDays: null, warnDays: 0,   summary: "does not expire; replaced by a later N95 fit test" },
+  // Transfill form: these four FDA competencies are colored on a one-year rule
+  // with no yellow band; its other dated records use the default.
+  tf_fda002: TRANSFILL_ANNUAL, tf_fda004: TRANSFILL_ANNUAL, tf_fda022: TRANSFILL_ANNUAL, tf_fda024: TRANSFILL_ANNUAL,
 };
 export function jc427DateRule(itemId) {
   return JC427_DATE_RULES[itemId] || JC427_DATE_RULES.default;

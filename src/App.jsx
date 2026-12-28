@@ -11,6 +11,9 @@ import { T, cardStyle, Icon, metaLabel, metaField, btnPrimary, btnOutline, BRAND
 import { TREND_KEY, TRENDS_COLLECTION, loadTrendData, locationLabel, locationFileName } from "./trendData";
 import { itemDateKey, itemDateInfo, FREQ } from "./checklistDates";
 import { SITE_TYPES, siteTypeOf, showsSection, TRANSFILL_SECTIONS, TRANSFILL_LOCATIONS, transfillRosterUpdate } from "./transfill";
+import { TRANSFILL_PERSONNEL_TEMPLATE_PATH, TRANSFILL_PERSONNEL_META, TRANSFILL_PERSONNEL_ITEMS, TRANSFILL_PERSONNEL_CAPACITY,
+  transfillPersonnelOf, nextTransfillSlot, employeeNamesOn, addEmployeeNames, isPersonnelSheet } from "./transfillPersonnel";
+import { parseOp541t, repairOp541tSections, op541tSheets, isVehicleSheetName } from "./op541t";
 import TrendDashboard from "./TrendDashboard";
 import ReadinessDashboard from "./ReadinessDashboard";
 import { HandHygieneCard, HandHygieneTracker } from "./HandHygiene";
@@ -724,6 +727,40 @@ async function deleteVisitFromFirestore(id) {
   await deleteDoc(doc(db, IN_PROGRESS_VISITS_COLLECTION, id));
 }
 
+// The two personnel reviews on a visit: the JC 427, and the version transfill
+// locations are held to (the OP 541T's Personnel Records tab). Same shape and
+// same rule for both, so every place that lists findings treats them alike.
+const PERSONNEL_FORMS = {
+  transfill: { label: "JC 427 Transfill", category: "Personnel Records (JC 427 Transfill)", idPrefix: "pers" },
+  jc427:     { label: "JC 427",           category: "Personnel Records (JC 427)",           idPrefix: "jc427" },
+};
+// Every personnel finding: "No" answers, plus dated records that are expired
+// or inside their expiring-soon window (rules in ./jc427.js). Each carries
+// that employee's own comment.
+function personnelFindings(visit) {
+  const sets = [
+    { form: PERSONNEL_FORMS.transfill, slots: visit.personnelSlots, items: visit.personnelItems, answers: visit.personnelAnswers, dates: visit.personnelDates, comments: visit.personnelComments },
+    { form: PERSONNEL_FORMS.jc427,     slots: visit.jc427Slots,     items: visit.jc427Items,     answers: visit.jc427Answers,     dates: visit.jc427Dates,     comments: visit.jc427Comments },
+  ];
+  const out = [];
+  sets.forEach(({ form, slots = [], items = [], answers = {}, dates = {}, comments = {} }) => {
+    const notes = migrateJC427Comments(comments, slots, items, answers, dates);
+    items.forEach(item => slots.forEach(slot => {
+      const key = jc427Key(item.id, slot);
+      let text = item.text;
+      if (item.answerType === "yn") {
+        if (answers[key] !== "no") return;
+      } else {
+        const status = getJC427ItemStatus(item.id, slot, dates);
+        if (!isJC427DateFinding(status)) return;
+        text = `${item.text} — ${jc427FindingSuffix(status)}`;
+      }
+      out.push({ form, key, text, who: String(slot.name || "").trim() || `Employee (col ${slot.col})`, comment: jc427Comment(notes, item.id, slot) });
+    }));
+  });
+  return out;
+}
+
 // Builds the flat list of checkable follow-up items from a saved visit's failed
 // findings. Each item carries a category and subheader so ChecklistView can
 // group them under labelled sections (binder name, unit #, PST name, etc.).
@@ -732,9 +769,7 @@ function buildChecklistItems(visit) {
   let n = 0;
   const { states = {}, op541Sections = [], op541States = {}, op541Comments = {},
           op541tSections = [], op541tStates = {}, op541tComments = {},
-          op541VehicleInfo = {},
-          personnelSlots = [], personnelItems = [], personnelAnswers = {}, personnelComments = {},
-          jc427Slots = [], jc427Items = [], jc427Answers = {}, jc427Dates = {}, jc427Comments = {} } = visit;
+          op541VehicleInfo = {} } = visit;
 
   SECTIONS.forEach((sec, si) => {
     const category = SECTION_TO_CHECKLIST_CATEGORY[sec.id];
@@ -768,12 +803,12 @@ function buildChecklistItems(visit) {
   op541tSections.forEach(sec => {
     const vInfo = op541VehicleInfo[sec.sheetLabel] || {};
     let category, subheader;
-    if (vInfo.vehicleNum) {
+    if (vInfo.vehicleNum || isVehicleSheetName(sec.items[0]?.sheetName)) {
       category = "Vehicles";
-      subheader = `Unit # ${vInfo.vehicleNum}${vInfo.pstName ? ` — ${vInfo.pstName}` : ""} (OP 541T)`;
+      subheader = `${vInfo.vehicleNum ? `Unit # ${vInfo.vehicleNum}` : sec.sheetLabel}${vInfo.pstName ? ` — ${vInfo.pstName}` : ""} (OP 541T)`;
     } else {
-      category = "PST Visits";
-      subheader = vInfo.pstName ? `${vInfo.pstName} — OP 541T` : `OP 541T — ${sec.sheetLabel}`;
+      category = "OP 541T Facility";
+      subheader = sec.label || sec.sheetLabel;
     }
     sec.items.forEach(item => {
       if (op541tStates[item.key] === "no") {
@@ -782,41 +817,8 @@ function buildChecklistItems(visit) {
     });
   });
 
-  // Personnel/Medical File "No" answers, one follow-up item per (item, employee).
-  // FDA File date items aren't included — there's no in-app validity ruleset to
-  // judge a date as a "failure" (that's left to the file's own conditional
-  // formatting on export), so there's no clean signal to surface here yet.
-  personnelItems.forEach(item => {
-    if (item.answerType !== "yn") return;
-    personnelSlots.forEach(slot => {
-      const key = `${item.key}|${slot.sheetName}|${slot.col}`;
-      if (personnelAnswers[key] === "no") {
-        items.push({ id: `i${n++}`, category: "Personnel", subheader: slot.name, text: item.text, comment: personnelComments[item.key] || "", done: false });
-      }
-    });
-  });
-
-  // JC 427: "No" answers, plus expired (red) or expiring-soon (yellow)
-  // competency/date items — unlike OP 541T's FDA dates, JC 427 has a real
-  // ruleset (the template's own: see ./jc427.js), so there's a clean signal to
-  // surface here. Each finding carries that employee's own comment.
-  const jc427Notes = migrateJC427Comments(jc427Comments, jc427Slots, jc427Items, jc427Answers, jc427Dates);
-  jc427Items.forEach(item => {
-    jc427Slots.forEach(slot => {
-      const key = jc427Key(item.id, slot);
-      const subheader = slot.name || `Employee (col ${slot.col})`;
-      const comment = jc427Comment(jc427Notes, item.id, slot);
-      if (item.answerType === "yn") {
-        if (jc427Answers[key] === "no") {
-          items.push({ id: `i${n++}`, category: "Personnel Records (JC 427)", subheader, text: item.text, comment, done: false });
-        }
-      } else {
-        const status = getJC427ItemStatus(item.id, slot, jc427Dates);
-        if (isJC427DateFinding(status)) {
-          items.push({ id: `i${n++}`, category: "Personnel Records (JC 427)", subheader, text: `${item.text} — ${jc427FindingSuffix(status)}`, comment, done: false });
-        }
-      }
-    });
+  personnelFindings(visit).forEach(f => {
+    items.push({ id: `i${n++}`, category: f.form.category, subheader: f.who, text: f.text, comment: f.comment, done: false });
   });
 
   return items;
@@ -837,9 +839,7 @@ function buildAfterVisitFindings(visit) {
   const t = v => String(v ?? "").trim();
   const { states = {}, op541Sections = [], op541States = {}, op541Comments = {},
           op541tSections = [], op541tStates = {}, op541tComments = {},
-          op541VehicleInfo = {},
-          personnelSlots = [], personnelItems = [], personnelAnswers = {}, personnelComments = {},
-          jc427Slots = [], jc427Items = [], jc427Answers = {}, jc427Dates = {}, jc427Comments = {} } = visit;
+          op541VehicleInfo = {} } = visit;
 
   const selfAudit = (sections, stateMap, commentMap, idPrefix, form) => {
     sections.forEach(sec => {
@@ -879,35 +879,10 @@ function buildAfterVisitFindings(visit) {
     });
   });
 
-  personnelItems.forEach(item => {
-    if (item.answerType !== "yn") return;
-    personnelSlots.forEach(slot => {
-      const key = `${item.key}|${slot.sheetName}|${slot.col}`;
-      if (personnelAnswers[key] !== "no") return;
-      out.push({
-        id: `pers:${key}`, category: "Personnel", prefix: t(slot.name) || `Employee (col ${slot.col})`,
-        text: item.text, comment: t(personnelComments[item.key]), source: "Personnel / Medical File",
-      });
-    });
-  });
-
-  // Same JC 427 rule as the follow-up checklist: "No" answers, plus dates that
-  // are expired or inside their expiring-soon window.
-  const jc427Notes = migrateJC427Comments(jc427Comments, jc427Slots, jc427Items, jc427Answers, jc427Dates);
-  jc427Items.forEach(item => {
-    jc427Slots.forEach(slot => {
-      const key = jc427Key(item.id, slot);
-      const base = {
-        id: `jc427:${key}`, category: "Personnel Records (JC 427)", prefix: t(slot.name) || `Employee (col ${slot.col})`,
-        comment: jc427Comment(jc427Notes, item.id, slot), source: "JC 427 Personnel Records Review",
-      };
-      if (item.answerType === "yn") {
-        if (jc427Answers[key] === "no") out.push({ ...base, text: item.text });
-      } else {
-        const status = getJC427ItemStatus(item.id, slot, jc427Dates);
-        if (isJC427DateFinding(status))
-          out.push({ ...base, text: `${item.text} — ${jc427FindingSuffix(status)}` });
-      }
+  personnelFindings(visit).forEach(f => {
+    out.push({
+      id: `${f.form.idPrefix}:${f.key}`, category: f.form.category, prefix: f.who,
+      text: f.text, comment: f.comment, source: `${f.form.label} Personnel Records Review`,
     });
   });
 
@@ -1136,140 +1111,6 @@ function buildVehicleWrites(sections, vehicleInfoMap, cellMap) {
   }));
 }
 
-// Builds the row content for a brand-new "Accreditation Specialist Responses"
-// sheet — one block per employee (Name/Job Title/Hire Date, then each
-// category's items with the specialist's answer/date and comment). This
-// replaced an earlier version that patched answers directly into the
-// original "Personnel Records"/"Additional Personnel Records" cells: that
-// depended on guessed row/column positions in the real template and, in
-// practice, exported with none of the specialist's answers actually written.
-// A dedicated sheet the app fully controls (rather than reverse-engineered
-// coordinates in someone else's template) sidesteps that failure mode
-// entirely, while still keeping every employee's own name attached to their
-// answers right next to them.
-function buildPersonnelResponseSheetRows(slots, items, answers, dates, comments) {
-  if (slots.length === 0) return [];
-  const categories = ["Personnel File", "Medical File", "FDA File"];
-  const rows = [["Accreditation Specialist Responses — Personnel Records Review"], []];
-
-  slots.forEach((slot, idx) => {
-    const sid = `${slot.sheetName}|${slot.col}`;
-    rows.push([`Employee ${idx + 1}`]);
-    rows.push(["Name", slot.name || ""]);
-    rows.push(["Job Title", slot.jobTitle || ""]);
-    rows.push(["Hire Date", slot.hireDate || ""]);
-    rows.push([]);
-
-    categories.forEach(cat => {
-      const catItems = items.filter(it => it.category === cat);
-      if (catItems.length === 0) return;
-      rows.push([cat]);
-      rows.push(["Item", "Response", "Comment"]);
-      catItems.forEach(item => {
-        const key = `${item.key}|${sid}`;
-        let value = "";
-        if (item.answerType === "yn") {
-          const v = answers[key];
-          value = v === "yes" ? "Y" : v === "no" ? "N" : v === "na" ? "N/A" : "";
-        } else {
-          value = dates[key] || "";
-        }
-        rows.push([item.text, value, comments[item.key] || ""]);
-      });
-      rows.push([]);
-    });
-  });
-
-  return rows;
-}
-
-// Appends a brand-new worksheet (not part of the original template) to the
-// zip: writes its sheetData part, then registers it in the three places
-// OOXML requires — [Content_Types].xml, xl/_rels/workbook.xml.rels, and the
-// <sheets> list in xl/workbook.xml — so Excel actually recognizes the new
-// tab. All new elements use createElementNS/setAttributeNS (never plain
-// createElement/setAttribute) for the same reason as everywhere else in this
-// file: unnamespaced elements force an xmlns="" override that Excel silently
-// fails to parse as real content.
-async function addNewWorksheetFromRows(zip, parser, serializer, sheetName, rows) {
-  const NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
-  const R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-
-  const existingSheetNums = Object.keys(zip.files)
-    .map(p => /^xl\/worksheets\/sheet(\d+)\.xml$/.exec(p))
-    .filter(Boolean)
-    .map(m => parseInt(m[1], 10));
-  const nextNum = (existingSheetNums.length ? Math.max(...existingSheetNums) : 0) + 1;
-  const newPath = `xl/worksheets/sheet${nextNum}.xml`;
-
-  const sheetDoc = parser.parseFromString(
-    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="${NS}"><sheetData></sheetData></worksheet>`,
-    "application/xml"
-  );
-  const sheetDataEl = sheetDoc.getElementsByTagName("sheetData")[0];
-  rows.forEach((rowVals, rIdx) => {
-    const rowNum = rIdx + 1;
-    const rowEl = sheetDoc.createElementNS(NS, "row");
-    rowEl.setAttribute("r", String(rowNum));
-    (rowVals || []).forEach((val, cIdx) => {
-      if (val === undefined || val === null || val === "") return;
-      const address = numToColLetters(cIdx + 1) + rowNum;
-      const cellEl = sheetDoc.createElementNS(NS, "c");
-      cellEl.setAttribute("r", address);
-      setInlineStringValue(sheetDoc, cellEl, String(val));
-      rowEl.appendChild(cellEl);
-    });
-    sheetDataEl.appendChild(rowEl);
-  });
-  zip.file(newPath, `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n${serializer.serializeToString(sheetDoc)}`);
-
-  // [Content_Types].xml
-  const ctPath = "[Content_Types].xml";
-  const ctDoc = parser.parseFromString(await zip.file(ctPath).async("string"), "application/xml");
-  assertParsedOk(ctDoc, ctPath);
-  const overrideEl = ctDoc.createElementNS(ctDoc.documentElement.namespaceURI, "Override");
-  overrideEl.setAttribute("PartName", "/" + newPath);
-  overrideEl.setAttribute("ContentType", "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml");
-  ctDoc.documentElement.appendChild(overrideEl);
-  zip.file(ctPath, serializer.serializeToString(ctDoc));
-
-  // xl/_rels/workbook.xml.rels
-  const relsPath = "xl/_rels/workbook.xml.rels";
-  const relsDoc = parser.parseFromString(await zip.file(relsPath).async("string"), "application/xml");
-  assertParsedOk(relsDoc, relsPath);
-  const relEls = relsDoc.getElementsByTagName("Relationship");
-  let maxRid = 0;
-  for (let i = 0; i < relEls.length; i++) {
-    const m = /^rId(\d+)$/.exec(relEls[i].getAttribute("Id"));
-    if (m) maxRid = Math.max(maxRid, parseInt(m[1], 10));
-  }
-  const newRid = `rId${maxRid + 1}`;
-  const newRelEl = relsDoc.createElementNS(relsDoc.documentElement.namespaceURI, "Relationship");
-  newRelEl.setAttribute("Id", newRid);
-  newRelEl.setAttribute("Type", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet");
-  newRelEl.setAttribute("Target", `worksheets/sheet${nextNum}.xml`);
-  relsDoc.documentElement.appendChild(newRelEl);
-  zip.file(relsPath, serializer.serializeToString(relsDoc));
-
-  // xl/workbook.xml
-  const wbPath = "xl/workbook.xml";
-  const wbDoc = parser.parseFromString(await zip.file(wbPath).async("string"), "application/xml");
-  assertParsedOk(wbDoc, wbPath);
-  const sheetsEl = wbDoc.getElementsByTagName("sheets")[0];
-  const sheetEls = wbDoc.getElementsByTagName("sheet");
-  let maxSheetId = 0;
-  for (let i = 0; i < sheetEls.length; i++) {
-    const sid = parseInt(sheetEls[i].getAttribute("sheetId"), 10);
-    if (!isNaN(sid)) maxSheetId = Math.max(maxSheetId, sid);
-  }
-  const newSheetEl = wbDoc.createElementNS(wbDoc.documentElement.namespaceURI, "sheet");
-  newSheetEl.setAttribute("name", sheetName);
-  newSheetEl.setAttribute("sheetId", String(maxSheetId + 1));
-  newSheetEl.setAttributeNS(R_NS, "r:id", newRid);
-  sheetsEl.appendChild(newSheetEl);
-  zip.file(wbPath, serializer.serializeToString(wbDoc));
-}
-
 // Attaches native Excel cell notes (the classic red-corner-hover kind, not
 // the newer "threaded comments") to specific cells on one worksheet. This is
 // a legacy, VML-based mechanism with three moving parts per sheet: a
@@ -1388,10 +1229,7 @@ async function addLegacyCommentsToSheet(zip, parser, serializer, sheetPath, shee
 // block above). Items without a known write target (item.cOnSite == null)
 // are skipped rather than guessed at. vehicleWrites additionally writes PST Name
 // into B4 and Vehicle # into B5 of each vehicle sheet that has one set.
-// personnelResponseRows (if non-empty) gets appended as a brand-new
-// "Accreditation Specialist Responses" sheet rather than patched into the
-// original Personnel Records cells — see addNewWorksheetFromRows above.
-async function writeBackToOriginalWorkbook(bufferBytes, sections, states, comments, vehicleWrites = [], personnelResponseRows = [], jc427Writes = []) {
+async function writeBackToOriginalWorkbook(bufferBytes, sections, states, comments, vehicleWrites = [], jc427Writes = []) {
   const JSZip = (await importChunk(() => import("jszip"))).default;
   const zip = await JSZip.loadAsync(bufferBytes.buffer ?? bufferBytes);
 
@@ -1565,12 +1403,7 @@ async function writeBackToOriginalWorkbook(bufferBytes, sections, states, commen
     zip.file(path, xml);
   });
 
-  let sheetsWritten = Object.keys(docs).length;
-  if (personnelResponseRows.length > 0) {
-    await addNewWorksheetFromRows(zip, parser, serializer, "Accreditation Specialist Responses", personnelResponseRows);
-    cellsWritten += personnelResponseRows.reduce((n, r) => n + (r || []).filter(v => v !== undefined && v !== null && v !== "").length, 0);
-    sheetsWritten += 1;
-  }
+  const sheetsWritten = Object.keys(docs).length;
 
   const buffer = await zip.generateAsync({ type: "arraybuffer" });
   return { buffer, cellsWritten, sheetsWritten };
@@ -1598,60 +1431,7 @@ function wrongOp541FileMessage(wb, fileName, formName, itemCount) {
   return null;
 }
 
-// Parses "Personnel Records" / "Additional Personnel Records" sheets — a
-// fundamentally different shape from every other OP 541T sheet: employees are
-// COLUMNS (C-L, 0-indexed 2-11; up to 10 per sheet) rather than rows.
-// Row positions are hardcoded from the real template (same convention as the
-// Facility/Vehicle hRow constants above) since this shape doesn't fit the
-// generic item-per-row parsing used everywhere else. Personnel File and
-// Medical File items are Y/N per employee; FDA File items are a date per
-// employee instead (validity is colored by the file's own conditional
-// formatting — this app doesn't reimplement that ruleset, just captures and
-// writes back whatever's entered).
-//
-// Only the employee Name is read from the uploaded file — Job Title, Hire
-// Date, and every Personnel/Medical/FDA answer are entered fresh by the
-// specialist in the app (per explicit request: there's no need to see
-// whatever's already on file for a location, only who's already listed).
-// None of the specialist-entered fields are patched back into these sheets'
-// own cells on export — see buildPersonnelResponseSheetRows below for why.
-const PERSONNEL_EMPLOYEE_COLS = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11]; // C-L
-const PERSONNEL_COMMENTS_COL = 13; // N
-const PERSONNEL_NAME_ROW_IDX = 4;  // row 5
-const PERSONNEL_ITEM_ROWS = [
-  ...[9, 10, 11, 12, 13, 14, 15, 16].map(rowIdx => ({ rowIdx, category: "Personnel File", answerType: "yn" })),
-  { rowIdx: 18, category: "Medical File", answerType: "yn" },
-  ...[20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30].map(rowIdx => ({ rowIdx, category: "FDA File", answerType: "date" })),
-];
-
-function parsePersonnelSheet(rows, sheetName) {
-  const nameRow = rows[PERSONNEL_NAME_ROW_IDX] || [];
-
-  const slots = PERSONNEL_EMPLOYEE_COLS
-    .map(col => ({
-      sheetName, col,
-      name: String(nameRow[col] || "").trim(),
-      jobTitle: "",
-      hireDate: "",
-    }))
-    .filter(s => s.name);
-
-  const items = PERSONNEL_ITEM_ROWS.map(({ rowIdx, category, answerType }, n) => {
-    const row = rows[rowIdx] || [];
-    return {
-      key: `personnel-${n}`,
-      rowIdx,
-      category,
-      answerType,
-      text: String(row[0] || "").trim(),
-      comment: String(row[PERSONNEL_COMMENTS_COL] || "").trim(),
-    };
-  }).filter(it => it.text);
-
-  return { slots, items };
-}
-
-async function writeTrendData(visitId, meta, locations, sections, states, comments, op541Sections, op541States, op541Comments, op541tSections, op541tStates, op541tComments, tabComments, personnelSlots = [], personnelItems = [], personnelAnswers = {}, personnelComments = {}, jc427Slots = [], jc427Items = [], jc427Answers = {}, jc427Dates = {}, jc427Comments = {}, itemDates = {}) {
+async function writeTrendData(visitId, meta, locations, sections, states, comments, op541Sections, op541States, op541Comments, op541tSections, op541tStates, op541tComments, tabComments, personnel = {}, itemDates = {}) {
   try {
     // Remove any prior records for this visitId so re-saves don't duplicate
     const existing = loadTrendData().filter(r => r.visitId !== visitId);
@@ -1703,38 +1483,9 @@ async function writeTrendData(visitId, meta, locations, sections, states, commen
       });
     });
 
-    // Personnel Records Review — Personnel/Medical File "No" answers, one
-    // record per (item, employee). FDA File dates are excluded (no in-app
-    // validity ruleset to judge them by — see buildChecklistItems).
-    personnelItems.forEach(item => {
-      if (item.answerType !== "yn") return;
-      personnelSlots.forEach(slot => {
-        const key = `${item.key}|${slot.sheetName}|${slot.col}`;
-        if (personnelAnswers[key] === "no") {
-          records.push({ ...base, section: `OP 541T — Personnel Records (${slot.name})`, formRef: "OP 541T Personnel Records", itemText: item.text, comment: personnelComments[item.key] || "", visitType: "op541t" });
-        }
-      });
-    });
-
-    // JC 427 — "No" answers, plus expired/expiring-soon competency dates
-    // (the template's own ruleset, unlike OP 541T's FDA dates).
-    const jc427Notes = migrateJC427Comments(jc427Comments, jc427Slots, jc427Items, jc427Answers, jc427Dates);
-    jc427Items.forEach(item => {
-      jc427Slots.forEach(slot => {
-        const key = jc427Key(item.id, slot);
-        const who = slot.name || `Employee (col ${slot.col})`;
-        const comment = jc427Comment(jc427Notes, item.id, slot);
-        if (item.answerType === "yn") {
-          if (jc427Answers[key] === "no") {
-            records.push({ ...base, section: `JC 427 — Personnel Records (${who})`, formRef: "JC 427 Personnel Records", itemText: item.text, comment, visitType: "jc427" });
-          }
-        } else {
-          const status = getJC427ItemStatus(item.id, slot, jc427Dates);
-          if (isJC427DateFinding(status)) {
-            records.push({ ...base, section: `JC 427 — Personnel Records (${who})`, formRef: "JC 427 Personnel Records", itemText: `${item.text} — ${jc427FindingSuffix(status)}`, comment, visitType: "jc427" });
-          }
-        }
-      });
+    // Personnel records — JC 427 and its transfill version
+    personnelFindings(personnel).forEach(f => {
+      records.push({ ...base, section: `${f.form.label} — Personnel Records (${f.who})`, formRef: `${f.form.label} Personnel Records`, itemText: f.text, comment: f.comment, visitType: "jc427" });
     });
 
     // Write a summary record even if no issues (for clean visit tracking)
@@ -1908,6 +1659,18 @@ const JC427_INSTRUCTIONS = [
   { title: "Non-Clinical Competency Assessments", body: "Employees MUST complete online competencies, pertaining to their job responsibilities, on Docebo: My Training Not Completed - or use search tool. Completed Competency Assessment (SE form) and certificate are to be placed in employee file.\n\nNON-CLINICAL COMPETENCIES ARE NOT REQUIRED FOR CLINICIANS." },
   { title: "Clinical Competency Assessment (CCA) Online Trainings", body: "Clinicians MUST complete online competencies, pertaining to their job responsibilities, on Docebo: My Training Not Completed - or use search tool. Completed certificates are to be placed in employee file." },
   { title: "File Requirements", body: "ALL employees MUST have a Personnel file and a SEPARATE Medical File.\nEmployees transfilling or curbside filling liquid oxygen MUST have a SEPARATE FDA File." },
+];
+
+// The transfill form's own guidance: its Comments column, plus how its dates
+// are colored.
+const JC427T_INSTRUCTIONS = [
+  { title: "\"Okay to Hire\" Email", body: TRANSFILL_PERSONNEL_ITEMS[0].comment },
+  { title: "Job Description", body: "Print from ICIMS." },
+  { title: "Policy Acknowledgment / Computer Password Confidentiality", body: "Print from ICIMS." },
+  { title: "Medical Certificate (CDL only)", body: "Verify CDL driver has current medical card." },
+  { title: "FDA File", body: "Enter the date only; leave it blank if it doesn't apply.\n\nOne year: High Pressure Transfilling (FDA 002), Liquid Oxygen Delivery (FDA 004), Hand Held Analyzer (FDA 022) and Paramagnetic Oxygen Analyzer (FDA 024).\nThree years, flagged in the final 12 months: everything else in the FDA File." },
+  { title: "Oxygen Analyzer (SE 801)", body: "Repair Facilities Only." },
+  { title: "Repair Tech Assessments", body: "Docebo certificate only." },
 ];
 
 // Date rules (jc427ItemDateInfo and friends) live in ./jc427.js — they match
@@ -2342,6 +2105,7 @@ const TAB = {
   roster:   SECTIONS.length + 6,
   readiness: SECTIONS.length + 7,
   handHygiene: SECTIONS.length + 8,
+  jc427t:   SECTIONS.length + 9,
 };
 // Reference tabs are read-only lookups rather than part of the visit's
 // checklist — "Checklist" in the header nav bounces off these back to tab 0.
@@ -2545,7 +2309,8 @@ function ChecklistQrCode({ value }) {
 // Standalone follow-up checklist page, opened via ?checklist=<visitId>. Used by
 // both the location manager (checking items off) and the accreditation
 // specialist (watching live progress) — no auth, the visit ID is the secret.
-const CHECKLIST_CATEGORY_ORDER = ["Warehouse", "Vehicles", "PST Visits", "Personnel", "Personnel Records (JC 427)", "Binders"];
+// "Personnel" is only on checklists made before transfill records had their own tab.
+const CHECKLIST_CATEGORY_ORDER = ["Warehouse", "OP 541T Facility", "Vehicles", "PST Visits", "Personnel", ...Object.values(PERSONNEL_FORMS).map(f => f.category), "Binders"];
 
 // Branded shell shared by all three ChecklistView states (loading / not-found /
 // ready) so the unauthenticated page carries the same header chrome as the
@@ -3288,105 +3053,6 @@ function usDateToIso(us) {
   return m ? `${m[3]}-${m[1]}-${m[2]}` : "";
 }
 
-function PersonnelRecordsPanel({ slots, items, answers, setAnswers, dates, setDates, comments, setComments, onAddEmployee, onRemoveEmployee, onUpdateSlot, canAddEmployee }) {
-  const slotId = s => `${s.sheetName}|${s.col}`;
-  const categories = ["Personnel File", "Medical File", "FDA File"];
-  const groups = categories
-    .map(cat => ({ cat, items: items.filter(it => it.category === cat) }))
-    .filter(g => g.items.length > 0);
-
-  const fieldStyle = { width: "100%", fontSize: 13, padding: "6px 8px", border: `1px solid ${T.gray200}`, borderRadius: 4, boxSizing: "border-box", color: T.ink };
-  const labelStyle = { fontSize: 11, color: T.gray600, marginBottom: 4, fontWeight: 600 };
-
-  return (
-    <div style={{ marginTop: 24 }}>
-      <div style={{ background: BRAND, color: "#fff", padding: "10px 16px", marginBottom: 12, borderRadius: 6, fontWeight: 700, fontSize: 13, letterSpacing: "0.04em" }}>
-        Personnel Records Review
-      </div>
-
-      {slots.map((s, idx) => {
-        const sid = slotId(s);
-        return (
-          <div key={sid} style={{ border: `1px solid ${T.gray200}`, borderRadius: 8, padding: 16, marginBottom: 16, background: "#fff" }}>
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
-              <div style={{ fontWeight: 700, color: BRAND, fontSize: 14 }}>Employee {idx + 1}</div>
-              <button onClick={() => onRemoveEmployee(s)} style={{ fontSize: 11, color: T.error, background: "none", border: "none", cursor: "pointer", padding: 0 }}>
-                Remove
-              </button>
-            </div>
-
-            <div style={{ display: "flex", gap: 12, marginBottom: 16, flexWrap: "wrap" }}>
-              <label style={{ flex: "2 1 220px" }}>
-                <div style={labelStyle}>Name</div>
-                <input value={s.name} onChange={e => onUpdateSlot(s.sheetName, s.col, "name", e.target.value)} style={fieldStyle} />
-              </label>
-              <label style={{ flex: "2 1 220px" }}>
-                <div style={labelStyle}>Job Title</div>
-                <input value={s.jobTitle} onChange={e => onUpdateSlot(s.sheetName, s.col, "jobTitle", e.target.value)} style={fieldStyle} />
-              </label>
-              <label style={{ flex: "1 1 160px" }}>
-                <div style={labelStyle}>Hire Date</div>
-                <input value={s.hireDate} onChange={e => onUpdateSlot(s.sheetName, s.col, "hireDate", e.target.value)} placeholder="MM/DD/YYYY" style={fieldStyle} />
-              </label>
-            </div>
-
-            {groups.map(({ cat, items: catItems }) => (
-              <div key={cat} style={{ background: T.successBg, border: "1px solid #c8e6c9", borderRadius: 6, padding: "10px 12px", marginBottom: 12 }}>
-                <div style={{ fontWeight: 700, color: T.success, fontSize: 11, textTransform: "uppercase", letterSpacing: "0.04em", marginBottom: 8 }}>{cat}</div>
-                {catItems.map(item => {
-                  const key = `${item.key}|${sid}`;
-                  return (
-                    <div key={item.key} style={{ padding: "8px 0", borderTop: "1px solid rgba(0,0,0,0.06)" }}>
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
-                        <div style={{ fontSize: 12, color: T.ink, flex: 1 }}>{item.text}</div>
-                        {item.answerType === "yn" ? (
-                          <div style={{ display: "flex", gap: 4 }}>
-                            {["yes", "no", "na"].map(v => {
-                              const sc = STATUS_COLORS[v];
-                              const active = answers[key] === v;
-                              return (
-                                <button key={v} onClick={() => setAnswers(p => ({ ...p, [key]: v }))} aria-label={sc.aria} aria-pressed={active}
-                                  style={{ width: 40, padding: "4px 0", fontSize: 11, fontWeight: 700, borderRadius: 6, cursor: "pointer", fontFamily: "inherit", border: `1.5px solid ${active ? sc.border : T.gray200}`, background: active ? sc.bg : T.white, color: active ? sc.text : T.gray400 }}>
-                                  {sc.label}
-                                </button>
-                              );
-                            })}
-                          </div>
-                        ) : (
-                          <input
-                            type="date"
-                            value={usDateToIso(dates[key])}
-                            onChange={e => setDates(p => ({ ...p, [key]: isoToUsDate(e.target.value) }))}
-                            style={{ fontSize: 12, padding: "4px 6px", border: `1px solid ${T.gray200}`, borderRadius: 4, boxSizing: "border-box", color: T.ink }}
-                          />
-                        )}
-                      </div>
-                      <textarea
-                        value={comments[item.key] ?? ""}
-                        onChange={e => setComments(p => ({ ...p, [item.key]: e.target.value }))}
-                        rows={1}
-                        placeholder="Comments (shared across all employees)…"
-                        style={{ width: "100%", marginTop: 6, fontSize: 11, padding: "4px 6px", border: `1px solid ${T.gray200}`, borderRadius: 4, resize: "vertical", boxSizing: "border-box", color: T.ink }}
-                      />
-                    </div>
-                  );
-                })}
-              </div>
-            ))}
-          </div>
-        );
-      })}
-
-      <button
-        onClick={onAddEmployee}
-        disabled={!canAddEmployee}
-        style={{ width: "100%", padding: "10px", border: `2px dashed ${canAddEmployee ? BRAND : "#c0c0c0"}`, borderRadius: 6, background: "none", color: canAddEmployee ? BRAND : "#c0c0c0", fontWeight: 700, cursor: canAddEmployee ? "pointer" : "not-allowed" }}>
-        + Add Employee
-      </button>
-    </div>
-  );
-}
-
 // JC 427 entry layout: one employee card open at a time. Inside it, the 17
 // required records are a compact two-column Y / N / N/A checklist, and each
 // competency category (20 non-clinical, 25 clinical — mostly blank for any
@@ -3416,7 +3082,40 @@ function jc427StatusText(info) {
   if (!info.expires) return "Does not expire";
   return `${JC427_STATUS_PILL[info.status].word} ${info.expires}`;
 }
-const JC427_COMPETENCY_CATEGORIES = ["Non-Clinical Competency Assessments", "Clinical Competency Assessments"];
+const JC427_COMPETENCY_CATEGORIES = ["Non-Clinical Competency Assessments", "Clinical Competency Assessments", "FDA File"];
+
+// The OP 541T's Facility tab and each vehicle's tab, one shown at a time so a
+// vehicle's questions never run into the facility's or another vehicle's.
+function Op541tSheetPicker({ sheets, active, states, onPick }) {
+  const button = sheet => {
+    const items = sheet.sections.flatMap(s => s.items);
+    const done = items.filter(it => states[it.key]).length;
+    const no = items.filter(it => states[it.key] === "no").length;
+    const on = sheet === active;
+    const color = sheet.isVehicle ? T.tealDeep : BRAND;
+    return (
+      <button key={sheet.name} type="button" aria-pressed={on} onClick={() => onPick(sheet.name)}
+        style={{ minHeight: 48, padding: "6px 14px", textAlign: "left", borderRadius: T.radius, cursor: "pointer", fontFamily: "inherit",
+          border: `1.5px solid ${on ? color : T.gray300}`, background: on ? color : T.white, color: on ? "#fff" : T.ink }}>
+        <span style={{ display: "block", fontSize: 13.5, fontWeight: 700 }}>{sheet.title}</span>
+        <span style={{ display: "block", fontSize: 12, color: on ? "#fff" : T.gray600 }}>
+          {done} of {items.length} answered{no > 0 ? ` · ${no} issue${no !== 1 ? "s" : ""}` : ""}
+        </span>
+      </button>
+    );
+  };
+  const groups = [["Facility", sheets.filter(s => !s.isVehicle)], ["Vehicles", sheets.filter(s => s.isVehicle)]].filter(([, l]) => l.length > 0);
+  return (
+    <div style={{ display: "flex", gap: 24, flexWrap: "wrap", marginBottom: 18 }}>
+      {groups.map(([name, list]) => (
+        <div key={name} role="group" aria-label={`OP 541T ${name}`}>
+          <div style={{ fontSize: 11.5, fontWeight: 700, color: T.gray600, textTransform: "uppercase", letterSpacing: "0.06em", marginBottom: 6 }}>{name}</div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>{list.map(button)}</div>
+        </div>
+      ))}
+    </div>
+  );
+}
 
 function JC427Chevron({ open }) {
   return (
@@ -3509,7 +3208,9 @@ function JC427Row({ item, who, answer, onAnswer, date, info, onDate, comment, on
   );
 }
 
-function JC427Panel({ slots, items, answers, setAnswers, dates, setDates, comments, setComments, onAddEmployee, onRemoveEmployee, onUpdateSlot, canAddEmployee, onViewReport }) {
+function JC427Panel({ slots, items, answers, setAnswers, dates, setDates, comments, setComments, onAddEmployee, onRemoveEmployee, onUpdateSlot, canAddEmployee, onViewReport, transfill = false }) {
+  const formName = transfill ? "JC 427 Transfill" : "JC 427";
+  const instructions = transfill ? JC427T_INSTRUCTIONS : JC427_INSTRUCTIONS;
   const [showInstructions, setShowInstructions] = useState(false);
   // The one open card. null = not chosen yet (open the first), "" = the
   // specialist closed every card themselves (leave them closed).
@@ -3563,14 +3264,14 @@ function JC427Panel({ slots, items, answers, setAnswers, dates, setDates, commen
   return (
     <div style={{ margin: "24px auto 0", maxWidth: 1100 }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", background: BRAND, color: "#fff", padding: "10px 16px", marginBottom: 12, borderRadius: 6 }}>
-        <div style={{ fontWeight: 700, fontSize: 13, letterSpacing: "0.04em" }}>JC 427 — Personnel Records Review</div>
+        <div style={{ fontWeight: 700, fontSize: 13, letterSpacing: "0.04em" }}>{formName} — Personnel Records Review</div>
         <button onClick={() => setShowInstructions(true)} style={{ fontSize: 11, background: "rgba(255,255,255,0.15)", color: "#fff", border: "1px solid rgba(255,255,255,0.4)", borderRadius: 5, padding: "4px 10px", cursor: "pointer" }}>
           📖 View Instructions
         </button>
       </div>
 
       <div style={{ background: "#fff8e1", border: "1px solid #ffe082", borderRadius: 6, padding: "10px 14px", marginBottom: 16, fontSize: 12, color: T.warning, textAlign: "center" }}>
-        ALL employees MUST have a Personnel File and a SEPARATE Medical File. Employees transfilling or curbside filling liquid oxygen MUST have a SEPARATE FDA File.
+        ALL employees MUST have a Personnel File and a SEPARATE Medical File. {transfill ? "Employees transfilling" : "Employees transfilling or curbside filling liquid oxygen"} MUST have a SEPARATE FDA File.
       </div>
 
       {slots.length === 0 && (
@@ -3605,7 +3306,7 @@ function JC427Panel({ slots, items, answers, setAnswers, dates, setDates, commen
                 {complete
                   ? <JC427Pill fg={T.success} bg={T.successBg}>✓ Required records complete</JC427Pill>
                   : <JC427Pill fg={T.gray700} bg={T.gray100}>{answered} of {ynRequired.length} Y/N answered</JC427Pill>}
-                <JC427Pill fg={T.gray700} bg={T.gray100}>{dated} {dated === 1 ? "competency" : "competencies"} dated</JC427Pill>
+                <JC427Pill fg={T.gray700} bg={T.gray100}>{dated} {transfill ? `FDA record${dated === 1 ? "" : "s"}` : dated === 1 ? "competency" : "competencies"} dated</JC427Pill>
                 {issues > 0 && <JC427Pill fg={T.error} bg={T.errorBg} border={T.errorBorder}>{needsText(issues)}</JC427Pill>}
               </span>
             </button>
@@ -3626,7 +3327,7 @@ function JC427Panel({ slots, items, answers, setAnswers, dates, setDates, commen
                     <input value={s.hireDate} onChange={e => onUpdateSlot(s.sheetName, s.col, "hireDate", e.target.value)} placeholder="MM/DD/YYYY" style={fieldStyle} />
                   </label>
                   <button type="button"
-                    onClick={() => { if (window.confirm(`Remove ${who} and all of their JC 427 answers?`)) onRemoveEmployee(s); }}
+                    onClick={() => { if (window.confirm(`Remove ${who} and all of their ${formName} answers?`)) onRemoveEmployee(s); }}
                     style={{ height: 40, padding: "0 12px", fontSize: 13, fontWeight: 600, color: T.error, background: T.white, border: `1.5px solid ${T.errorBorder}`, borderRadius: T.radius, cursor: "pointer", fontFamily: "inherit" }}>
                     Remove employee
                   </button>
@@ -3656,12 +3357,13 @@ function JC427Panel({ slots, items, answers, setAnswers, dates, setDates, commen
                 {competencyGroups.length > 0 && (
                   <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                     <div>
-                      <h3 style={sectionTitle}>Competency assessments</h3>
-                      <div style={{ fontSize: 12.5, color: T.gray600 }}>Date only. Leave a competency blank if it doesn't apply to this employee.</div>
+                      <h3 style={sectionTitle}>{transfill ? "FDA File" : "Competency assessments"}</h3>
+                      <div style={{ fontSize: 12.5, color: T.gray600 }}>Date only. Leave it blank if it doesn't apply to this employee.</div>
                     </div>
                     {competencyGroups.map(g => {
                       const listKey = `${sid}|${g.cat}`;
-                      const listOpen = !!openLists[listKey];
+                      // The transfill form has the one list, so it starts open.
+                      const listOpen = openLists[listKey] ?? transfill;
                       let gDated = 0, gIssues = 0;
                       g.items.forEach(it => {
                         const key = jc427Key(it.id, s);
@@ -3670,11 +3372,11 @@ function JC427Panel({ slots, items, answers, setAnswers, dates, setDates, commen
                       });
                       return (
                         <div key={g.cat} style={{ border: `1px solid ${T.gray200}`, borderRadius: 10, overflow: "hidden" }}>
-                          <button type="button" aria-expanded={listOpen} onClick={() => setOpenLists(p => ({ ...p, [listKey]: !p[listKey] }))}
+                          <button type="button" aria-expanded={listOpen} onClick={() => setOpenLists(p => ({ ...p, [listKey]: !listOpen }))}
                             style={{ width: "100%", display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap", minHeight: 52, padding: "10px 14px", background: T.white, border: 0, cursor: "pointer", textAlign: "left", color: T.ink, fontFamily: "inherit" }}>
                             <JC427Chevron open={listOpen} />
-                            <span style={{ flex: "1 1 200px", fontSize: 14.5, fontWeight: 700 }}>{g.cat}</span>
-                            <span style={{ fontSize: 13, color: T.gray600 }}>{g.items.length} competencies · {gDated} dated</span>
+                            <span style={{ flex: "1 1 200px", fontSize: 14.5, fontWeight: 700 }}>{transfill ? "Competencies and training" : g.cat}</span>
+                            <span style={{ fontSize: 13, color: T.gray600 }}>{g.items.length} {transfill ? "records" : "competencies"} · {gDated} dated</span>
                             {gIssues > 0 && <JC427Pill fg={T.error} bg={T.errorBg} border={T.errorBorder}>{needsText(gIssues)}</JC427Pill>}
                           </button>
                           {listOpen && (
@@ -3715,10 +3417,10 @@ function JC427Panel({ slots, items, answers, setAnswers, dates, setDates, commen
         <div onClick={() => setShowInstructions(false)} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.5)", display: "flex", alignItems: "center", justifyContent: "center", zIndex: 1300, padding: 16 }}>
           <div onClick={e => e.stopPropagation()} style={{ background: "#fff", borderRadius: 10, maxWidth: 640, width: "100%", maxHeight: "85vh", overflowY: "auto", padding: 24 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16, borderBottom: `1px solid ${T.gray200}`, paddingBottom: 10 }}>
-              <div style={{ fontSize: 18, fontWeight: 700, color: T.ink }}>JC 427 Instructions</div>
+              <div style={{ fontSize: 18, fontWeight: 700, color: T.ink }}>{formName} Instructions</div>
               <button onClick={() => setShowInstructions(false)} style={{ background: "none", border: "none", fontSize: 22, cursor: "pointer", color: T.gray600, lineHeight: 1 }}>×</button>
             </div>
-            {JC427_INSTRUCTIONS.map((s, i) => (
+            {instructions.map((s, i) => (
               <div key={i} style={{ marginBottom: 14 }}>
                 <div style={{ fontWeight: 700, fontSize: 13, color: T.ink }}>{s.title}</div>
                 <div style={{ fontSize: 12, color: T.gray600, whiteSpace: "pre-line", marginTop: 3 }}>{s.body}</div>
@@ -4141,7 +3843,7 @@ function SurveyPrepApp() {
   const [op541BufferBytes, setOp541BufferBytes] = useState(null); // original file bytes for write-back export — never persisted
 
   // OP 541T state
-  const [op541tSections, setOp541tSections] = useState(() => draft?.op541tSections ?? []);
+  const [op541tSections, setOp541tSections] = useState(() => repairOp541tSections(draft?.op541tSections));
   const [op541tStates, setOp541tStates] = useState(() => draft?.op541tStates ?? {});
   const [op541tComments, setOp541tComments] = useState(() => draft?.op541tComments ?? {});
   const [op541tFileName, setOp541tFileName] = useState(() => draft?.op541tFileName ?? "");
@@ -4157,22 +3859,20 @@ function SurveyPrepApp() {
   const [expiredCheck, setExpiredCheck] = useState(null);
   const expiredAckRef = useRef("");
 
-  // Personnel Records Review state — employees are columns, not rows (see
-  // parsePersonnelSheet). personnelSlots covers both "Personnel Records" and
-  // "Additional Personnel Records" sheets combined; personnelAnswers/Dates are
-  // keyed by `${item.key}|${slot.sheetName}|${slot.col}`.
-  const [personnelSlots, setPersonnelSlots] = useState(() => draft?.personnelSlots ?? []);
-  const [personnelItems, setPersonnelItems] = useState(() => draft?.personnelItems ?? []);
-  const [personnelAnswers, setPersonnelAnswers] = useState(() => draft?.personnelAnswers ?? {});
-  const [personnelDates, setPersonnelDates] = useState(() => draft?.personnelDates ?? {});
-  const [personnelComments, setPersonnelComments] = useState(() => draft?.personnelComments ?? {});
-  // Sheet names (in order) that actually carry Personnel Records slots in the
-  // uploaded file — used to find the next free (sheetName, col) when a
-  // specialist adds an employee that wasn't already listed on the file.
-  const [personnelSheetNames, setPersonnelSheetNames] = useState(() => draft?.personnelSheetNames ?? []);
+  // Transfill personnel records (the JC 427 Transfill tab). Same keys as the
+  // JC 427 state below; transfillPersonnelOf converts anything saved before
+  // these records had their own tab.
+  const [draftPersonnel] = useState(() => transfillPersonnelOf(draft));
+  const [personnelSlots, setPersonnelSlots] = useState(draftPersonnel.slots);
+  const [personnelItems, setPersonnelItems] = useState(draftPersonnel.items);
+  const [personnelAnswers, setPersonnelAnswers] = useState(draftPersonnel.answers);
+  const [personnelDates, setPersonnelDates] = useState(draftPersonnel.dates);
+  const [personnelComments, setPersonnelComments] = useState(draftPersonnel.comments);
+  // Which of the OP 541T's tabs (Facility, Vehicle 1…) is showing.
+  const [op541tSheetName, setOp541tSheetName] = useState("");
 
   // JC 427 Personnel Records Review state — same "employees as columns"
-  // shape as OP 541T's Personnel Records, but the template ships with the
+  // shape as the transfill records above; the template ships with the
   // app itself (public/JC427_Template.xlsx) instead of being uploaded per
   // visit — there's no location self-audit data to compare against, so
   // there's nothing an upload would add over a bundled copy. Written
@@ -4263,7 +3963,7 @@ function SurveyPrepApp() {
       meta, states, comments, itemDates,
       op541Sections, op541States, op541Comments, op541FileName, op541VehicleInfo,
       op541tSections, op541tStates, op541tComments, op541tFileName,
-      personnelSlots, personnelItems, personnelAnswers, personnelDates, personnelComments, personnelSheetNames,
+      personnelSlots, personnelItems, personnelAnswers, personnelDates, personnelComments,
       jc427Slots, jc427Items, jc427Answers, jc427Dates, jc427Comments, jc427SheetNames, jc427Meta,
       tabComments, tabPatientInfo, handHygiene, additionalComments, afterVisitEmail, currentVisitId,
       expiredFormStatus,
@@ -4272,7 +3972,7 @@ function SurveyPrepApp() {
   }, [meta, states, comments, itemDates,
       op541Sections, op541States, op541Comments, op541FileName, op541VehicleInfo,
       op541tSections, op541tStates, op541tComments, op541tFileName,
-      personnelSlots, personnelItems, personnelAnswers, personnelDates, personnelComments, personnelSheetNames,
+      personnelSlots, personnelItems, personnelAnswers, personnelDates, personnelComments,
       jc427Slots, jc427Items, jc427Answers, jc427Dates, jc427Comments, jc427SheetNames, jc427Meta,
       tabComments, tabPatientInfo, handHygiene, additionalComments, afterVisitEmail, currentVisitId,
       expiredFormStatus]);
@@ -4307,20 +4007,17 @@ function SurveyPrepApp() {
     return { yes, no, na, pending, mismatch };
   }
 
-  function getJC427Stats() {
+  function personnelStats(slots, items, answers, dates) {
     let no = 0, expired = 0, expiring = 0;
-    jc427Items.forEach(item => {
-      jc427Slots.forEach(slot => {
-        const key = jc427Key(item.id, slot);
-        if (item.answerType === "yn") {
-          if (jc427Answers[key] === "no") no++;
-        } else {
-          const status = getJC427ItemStatus(item.id, slot, jc427Dates);
-          if (status === "red") expired++;
-          else if (status === "yellow") expiring++;
-        }
-      });
-    });
+    items.forEach(item => slots.forEach(slot => {
+      if (item.answerType === "yn") {
+        if (answers[jc427Key(item.id, slot)] === "no") no++;
+      } else {
+        const status = getJC427ItemStatus(item.id, slot, dates);
+        if (status === "red") expired++;
+        else if (status === "yellow") expiring++;
+      }
+    }));
     return { no, expired, expiring };
   }
 
@@ -4558,8 +4255,9 @@ function SurveyPrepApp() {
     try {
       const { buffer, cellsWritten, sheetsWritten } = await writeBackToOriginalWorkbook(
         op541tBufferBytes, op541tSections, op541tStates, op541tComments,
-        buildVehicleWrites(op541tSections, op541VehicleInfo, { name: { row: 2, col: 1 }, num: { row: 3, col: 1 } }),
-        buildPersonnelResponseSheetRows(personnelSlots, personnelItems, personnelAnswers, personnelDates, personnelComments)
+        // Vehicle # goes in D5, beside the form's own UNIT NUMBER label. The
+        // form has no spot for a driver, so the name goes in the empty A2.
+        buildVehicleWrites(op541tSections, op541VehicleInfo, { name: { row: 2, col: 1 }, num: { row: 5, col: 4 } })
       );
       const blob = new Blob([buffer], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
       const url = URL.createObjectURL(blob);
@@ -4582,140 +4280,73 @@ function SurveyPrepApp() {
     }
   }
 
-  // Adds a new employee card, assigning it the next free (sheetName, col) slot
-  // across whichever Personnel Records sheet(s) actually exist in the uploaded
-  // file (checked in file order, so "Personnel Records" fills before
-  // "Additional Personnel Records"). Name/Job Title/Hire Date start blank —
-  // the specialist types them in, same as any employee not already on file.
   function addPersonnelEmployee() {
-    const used = new Set(personnelSlots.map(s => `${s.sheetName}|${s.col}`));
-    for (const sheetName of personnelSheetNames) {
-      for (const col of PERSONNEL_EMPLOYEE_COLS) {
-        const k = `${sheetName}|${col}`;
-        if (!used.has(k)) {
-          setPersonnelSlots(prev => [...prev, { sheetName, col, name: "", jobTitle: "", hireDate: "" }]);
-          return;
-        }
-      }
-    }
-    const max = personnelSheetNames.length * PERSONNEL_EMPLOYEE_COLS.length;
-    alert(`This file has room for ${max} employees across ${personnelSheetNames.join(" / ") || "its Personnel Records sheet(s)"}, and all slots are filled.`);
+    const slot = nextTransfillSlot(personnelSlots);
+    if (slot) setPersonnelSlots(prev => [...prev, slot]);
+    else alert(`The form has room for ${TRANSFILL_PERSONNEL_CAPACITY} employees, and all slots are filled.`);
   }
 
   function removePersonnelEmployee(slot) {
-    const sid = `${slot.sheetName}|${slot.col}`;
-    setPersonnelSlots(prev => prev.filter(s => `${s.sheetName}|${s.col}` !== sid));
-    setPersonnelAnswers(prev => {
-      const next = { ...prev };
-      Object.keys(next).forEach(k => { if (k.endsWith(`|${sid}`)) delete next[k]; });
-      return next;
-    });
-    setPersonnelDates(prev => {
-      const next = { ...prev };
-      Object.keys(next).forEach(k => { if (k.endsWith(`|${sid}`)) delete next[k]; });
-      return next;
-    });
+    const sid = jc427SlotId(slot);
+    const without = prev => Object.fromEntries(Object.entries(prev).filter(([k]) => !k.endsWith(`|${sid}`)));
+    setPersonnelSlots(prev => prev.filter(s => jc427SlotId(s) !== sid));
+    setPersonnelAnswers(without);
+    setPersonnelDates(without);
+    setPersonnelComments(without);
   }
 
   function updatePersonnelSlot(sheetName, col, field, value) {
     setPersonnelSlots(prev => prev.map(s => (s.sheetName === sheetName && s.col === col) ? { ...s, [field]: value } : s));
   }
 
+  // Fills a blank copy of the form with this visit's transfill personnel
+  // records. Separate from the OP 541T export, which carries only the
+  // Facility and Vehicle answers.
+  async function exportTransfillPersonnel() {
+    try {
+      const res = await fetch(TRANSFILL_PERSONNEL_TEMPLATE_PATH);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const { buffer } = await writeBackToOriginalWorkbook(
+        new Uint8Array(await res.arrayBuffer()), [], {}, {}, [],
+        buildJC427Writes(personnelSlots, personnelItems, personnelAnswers, personnelDates, personnelComments, TRANSFILL_PERSONNEL_META, meta)
+      );
+      const url = URL.createObjectURL(new Blob([buffer], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }));
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `JC427_Transfill_${locationFileName(meta, rosterByLawson)}_${meta.date ? meta.date.replace(/\//g, "-") : "completed"}.xlsx`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      console.error("Transfill personnel export failed. Full stack:\n" + (err.stack || err));
+      alert(exportFailureMessage(err, "Export failed. Check your internet connection and try again."));
+    }
+  }
+
   async function handleOp541tUpload(file) {
     try {
       const buf = await file.arrayBuffer();
       const wb = XLSX.read(buf, { type: "array" });
-      const allSections = [];
-      const skippedSheets = [];
-      let globalIdx = 0;
-      let parsedPersonnelSlots = [];
-      let parsedPersonnelItems = null;
-      const parsedPersonnelSheetNames = [];
+      const sheets = wb.SheetNames.map(name => ({ name, rows: XLSX.utils.sheet_to_json(wb.Sheets[name], { header: 1, defval: "" }) }));
+      const { sections: filtered, skippedSheets } = parseOp541t(sheets);
 
-      for (const sheetName of wb.SheetNames) {
-        if (sheetName === "Formula") continue;
-
-        if (sheetName === "Personnel Records" || sheetName === "Additional Personnel Records") {
-          parsedPersonnelSheetNames.push(sheetName);
-          const ws = wb.Sheets[sheetName];
-          const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: "" });
-          const parsed = parsePersonnelSheet(rows, sheetName);
-          parsedPersonnelSlots = parsedPersonnelSlots.concat(parsed.slots);
-          if (!parsedPersonnelItems && parsed.items.length > 0) parsedPersonnelItems = parsed.items;
-          continue;
-        }
-
-        const ws = wb.Sheets[sheetName];
-        const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: "" });
-
-        const isVehicle = sheetName.startsWith("Vehicle");
-
-        let sheetLabel = sheetName.replace(/_/g, " ");
-
-        // For vehicle sheets, try to extract unit number from row 4 col C (index 3)
-        if (isVehicle && rows.length > 4) {
-          const unitNum = String(rows[4][3] || "").trim();
-          sheetLabel = unitNum ? `Unit # ${unitNum}` : sheetName;
-        }
-
-        let hRow = -1, cDesc = 1, cLoc = 2, cComments = 4, cOnSite = null;
-
-        if (isVehicle) {
-          // Vehicle sheets: desc=col A(0), loc=col B(1), on-site=col C(2), comments=col D(3)
-          hRow = 6; cDesc = 0; cLoc = 1; cComments = 3; cOnSite = 2;
-        } else {
-          // Facility sheet: policy=col A(0), desc=col B(1), loc=col C(2), on-site=col D(3), comments=col E(4)
-          hRow = 5; cDesc = 1; cLoc = 2; cComments = 4; cOnSite = 3;
-        }
-
-        if (hRow < 0 || hRow >= rows.length) { skippedSheets.push(sheetName); continue; }
-
-        let curSection = null;
-        for (let i = hRow + 1; i < rows.length; i++) {
-          const row = rows[i];
-          const desc     = String(row[cDesc]   || "").trim();
-          const locAns   = cLoc >= 0 ? String(row[cLoc] || "").trim().toUpperCase() : "";
-          const locComment = String(row[cComments] || "").trim();
-          const policy   = cDesc > 0 ? String(row[0] || "").trim() : "";
-
-          if (!desc) continue;
-          if (desc.toUpperCase() === "TOTAL" || desc.startsWith("=")) continue;
-
-          // Detect section headers: all-caps, no policy number
-          const hasPolicyNum = /^\d+\.\d+/.test(policy);
-          const isHeader = !hasPolicyNum && desc === desc.toUpperCase() && desc.length > 2 && !/^\d/.test(desc) && !["Y", "N", "NA", "N/A"].includes(desc);
-
-          if (isHeader) {
-            curSection = { sheetLabel, label: desc, items: [] };
-            allSections.push(curSection);
-          } else {
-            if (!curSection) {
-              curSection = { sheetLabel, label: "", items: [] };
-              allSections.push(curSection);
-            }
-            // Skip formula rows
-            if (locAns.startsWith("=")) continue;
-            curSection.items.push({
-              key: `op541t-${globalIdx++}`,
-              policy,
-              text: desc,
-              locAns: ["Y","N","NA","N/A"].includes(locAns) ? locAns : "",
-              locComment,
-              rowIdx: i,        // row index in the sheet (for write-back)
-              sheetName,        // actual Excel sheet name (for write-back)
-              cOnSite,          // On-Site Visit column index (for write-back)
-              cComments,        // Comments column index (for write-back)
-            });
-          }
-        }
-      }
-
-      // Remove empty sections
-      const filtered = allSections.filter(s => s.items.length > 0);
-
-      const itemCount = filtered.reduce((n, sec) => n + sec.items.length, 0) + (parsedPersonnelItems?.length || 0);
+      const itemCount = filtered.reduce((n, sec) => n + sec.items.length, 0);
       const rejection = wrongOp541FileMessage(wb, file.name, "OP 541T", itemCount);
       if (rejection) { alert(rejection); return; }
+
+      // A vehicle's driver and number are kept under its label, which becomes
+      // "Unit # …" once the file has a unit number. Carry them over when a
+      // new copy of the file changes that.
+      const oldLabel = Object.fromEntries(op541tSheets(op541tSections).map(s => [s.name, s.label]));
+      setOp541VehicleInfo(prev => {
+        const next = { ...prev };
+        op541tSheets(filtered).forEach(s => {
+          const was = oldLabel[s.name];
+          if (s.isVehicle && was && was !== s.label && prev[was] && !prev[s.label]) next[s.label] = prev[was];
+        });
+        return next;
+      });
 
       setOp541tBufferBytes(new Uint8Array(buf)); // store for write-back export
       setOp541tSections(filtered);
@@ -4735,38 +4366,15 @@ function SurveyPrepApp() {
       });
       setOp541tFileName(file.name);
 
-      // Merge parsed Personnel Records slots with whatever's already in state
-      // (from this session, or restored from a saved/synced visit) instead of
-      // replacing wholesale — otherwise re-uploading the file after loading a
-      // visit on a new device would silently discard any employee added via
-      // "+ Add Employee" and every specialist-entered field/answer, since none
-      // of that lives in the uploaded file to be re-parsed.
-      const existingBySid = new Map(personnelSlots.map(s => [`${s.sheetName}|${s.col}`, s]));
-      parsedPersonnelSlots.forEach(ps => {
-        const sid = `${ps.sheetName}|${ps.col}`;
-        if (!existingBySid.has(sid)) existingBySid.set(sid, ps);
-      });
-      const mergedSlots = Array.from(existingBySid.values());
-      const mergedItems = parsedPersonnelItems || personnelItems;
-
-      setPersonnelSlots(mergedSlots);
-      setPersonnelItems(mergedItems);
-      setPersonnelSheetNames(prevNames => {
-        const merged = new Set([...prevNames, ...parsedPersonnelSheetNames]);
-        return Array.from(merged);
-      });
-      const pa = {}, pd = {}, pc = {};
-      mergedItems.forEach(item => {
-        pc[item.key] = personnelComments[item.key] ?? (item.comment || "");
-        mergedSlots.forEach(slot => {
-          const key = `${item.key}|${slot.sheetName}|${slot.col}`;
-          if (item.answerType === "yn") pa[key] = personnelAnswers[key] ?? null;
-          else pd[key] = personnelDates[key] ?? "";
-        });
-      });
-      setPersonnelAnswers(pa);
-      setPersonnelDates(pd);
-      setPersonnelComments(pc);
+      // The personnel tabs only give the JC 427 Transfill tab its employee
+      // names. Employees already on the visit keep their place and answers.
+      const names = sheets.filter(s => isPersonnelSheet(s.name)).flatMap(s => employeeNamesOn(s.rows));
+      const { slots, left } = addEmployeeNames(personnelSlots, names);
+      const added = slots.length - personnelSlots.length;
+      if (added > 0) {
+        setPersonnelSlots(slots);
+        alert(`${added} employee name${added !== 1 ? "s" : ""} from this file ${added !== 1 ? "were" : "was"} added to the JC 427 Transfill tab. Personnel records are reviewed there, not with the OP 541T questions.${left ? `\n\n${left} more didn't fit: the form holds ${TRANSFILL_PERSONNEL_CAPACITY} employees.` : ""}`);
+      }
 
       if (skippedSheets.length > 0) {
         const parsedCount = wb.SheetNames.length - skippedSheets.length;
@@ -4832,7 +4440,7 @@ function SurveyPrepApp() {
     }
     try {
       const { buffer, cellsWritten, sheetsWritten } = await writeBackToOriginalWorkbook(
-        jc427BufferBytes, [], {}, {}, [], [],
+        jc427BufferBytes, [], {}, {}, [],
         buildJC427Writes(jc427Slots, jc427Items, jc427Answers, jc427Dates, jc427Comments, { ...jc427Meta, sheetNames: jc427SheetNames }, meta)
       );
       const blob = new Blob([buffer], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
@@ -4865,7 +4473,7 @@ function SurveyPrepApp() {
     setItemDates({});
     setOp541Sections([]); setOp541States({}); setOp541Comments({}); setOp541FileName(""); setOp541VehicleInfo({}); setOp541BufferBytes(null);
     setOp541tSections([]); setOp541tStates({}); setOp541tComments({}); setOp541tFileName(""); setOp541tBufferBytes(null);
-    setPersonnelSlots([]); setPersonnelItems([]); setPersonnelAnswers({}); setPersonnelDates({}); setPersonnelComments({}); setPersonnelSheetNames([]);
+    setPersonnelSlots([]); setPersonnelItems(TRANSFILL_PERSONNEL_ITEMS); setPersonnelAnswers({}); setPersonnelDates({}); setPersonnelComments({});
     // jc427Items/SheetName/Meta/BufferBytes describe the bundled template
     // itself (not per-visit data) and are left alone — only the employees
     // and their answers reset for the new visit.
@@ -4892,7 +4500,7 @@ function SurveyPrepApp() {
       meta, states, comments, itemDates,
       op541Sections, op541States, op541Comments, op541FileName, op541VehicleInfo,
       op541tSections, op541tStates, op541tComments, op541tFileName,
-      personnelSlots, personnelItems, personnelAnswers, personnelDates, personnelComments, personnelSheetNames,
+      personnelSlots, personnelItems, personnelAnswers, personnelDates, personnelComments,
       jc427Slots, jc427Items, jc427Answers, jc427Dates, jc427Comments, jc427SheetNames, jc427Meta,
       tabComments, tabPatientInfo, handHygiene, additionalComments, afterVisitEmail,
       expiredFormStatus,
@@ -4973,7 +4581,7 @@ function SurveyPrepApp() {
     }
     if (!window.confirm("Mark this visit as finalized? This will record it in your trend data.\n\nYou can re-finalize after making changes to update the trend entry.")) return;
     try {
-      await writeTrendData(currentVisitId, meta, locations, SECTIONS, states, comments, op541Sections, op541States, op541Comments, op541tSections, op541tStates, op541tComments, tabComments, personnelSlots, personnelItems, personnelAnswers, personnelComments, jc427Slots, jc427Items, jc427Answers, jc427Dates, jc427Comments, itemDates);
+      await writeTrendData(currentVisitId, meta, locations, SECTIONS, states, comments, op541Sections, op541States, op541Comments, op541tSections, op541tStates, op541tComments, tabComments, { personnelSlots, personnelItems, personnelAnswers, personnelDates, personnelComments, jc427Slots, jc427Items, jc427Answers, jc427Dates, jc427Comments }, itemDates);
       await writeHandHygiene(buildVisitPayload(currentVisitId), SECTIONS, rosterByLawson).catch(err => console.warn("Hand hygiene sync failed", err));
       setVisitFinalized(true);
       alert("Visit finalized and recorded in trend data.");
@@ -4983,7 +4591,7 @@ function SurveyPrepApp() {
   }
 
   function checklistVisitData() {
-    return { meta, states, comments, itemDates, op541Sections, op541States, op541Comments, op541tSections, op541tStates, op541tComments, op541VehicleInfo, personnelSlots, personnelItems, personnelAnswers, personnelComments, jc427Slots, jc427Items, jc427Answers, jc427Dates, jc427Comments };
+    return { meta, states, comments, itemDates, op541Sections, op541States, op541Comments, op541tSections, op541tStates, op541tComments, op541VehicleInfo, personnelSlots, personnelItems, personnelAnswers, personnelDates, personnelComments, jc427Slots, jc427Items, jc427Answers, jc427Dates, jc427Comments };
   }
 
   // Resolves once the attempt is over (an error has already been alerted), so
@@ -5037,16 +4645,16 @@ function SurveyPrepApp() {
     setOp541Comments(visit.op541Comments ?? {});
     setOp541FileName(visit.op541FileName ?? "");
     setOp541VehicleInfo(visit.op541VehicleInfo ?? {});
-    setOp541tSections(visit.op541tSections ?? []);
+    setOp541tSections(repairOp541tSections(visit.op541tSections));
     setOp541tStates(visit.op541tStates ?? {});
     setOp541tComments(visit.op541tComments ?? {});
     setOp541tFileName(visit.op541tFileName ?? "");
-    setPersonnelSlots(visit.personnelSlots ?? []);
-    setPersonnelItems(visit.personnelItems ?? []);
-    setPersonnelAnswers(visit.personnelAnswers ?? {});
-    setPersonnelDates(visit.personnelDates ?? {});
-    setPersonnelComments(visit.personnelComments ?? {});
-    setPersonnelSheetNames(visit.personnelSheetNames ?? []);
+    const personnel = transfillPersonnelOf(visit);
+    setPersonnelSlots(personnel.slots);
+    setPersonnelItems(personnel.items);
+    setPersonnelAnswers(personnel.answers);
+    setPersonnelDates(personnel.dates);
+    setPersonnelComments(personnel.comments);
     // jc427Items/SheetName/Meta describe the bundled template itself, always
     // sourced live from the fetch effect — not restored from the saved visit.
     setJc427Slots(visit.jc427Slots ?? []);
@@ -5414,16 +5022,19 @@ function SurveyPrepApp() {
   const isOp541Tab    = activeTab === TAB.op541;
   const isOp541tTab   = activeTab === TAB.op541t;
   const isJc427Tab    = activeTab === TAB.jc427;
+  const isJc427tTab   = activeTab === TAB.jc427t;
   const isPolicyTab   = activeTab === TAB.policy;
   const isTrendsTab   = activeTab === TAB.trends;
   const isFollowUpTab = activeTab === TAB.followUp;
   const isRosterTab   = activeTab === TAB.roster;
   const isReadinessTab = activeTab === TAB.readiness;
   const isHandHygieneTab = activeTab === TAB.handHygiene;
-  const isExtraTab = isOp541Tab || isOp541tTab || isJc427Tab || isPolicyTab || isTrendsTab || isFollowUpTab || isRosterTab || isHandHygieneTab;
+  const isExtraTab = isOp541Tab || isOp541tTab || isJc427Tab || isJc427tTab || isPolicyTab || isTrendsTab || isFollowUpTab || isRosterTab || isHandHygieneTab;
   const sec = isExtraTab ? null : SECTIONS[activeTab];
   const op541Stats  = getOp541Stats();
   const op541tStats = getOp541tStats();
+  const op541tSheetList = op541tSheets(op541tSections);
+  const op541tSheet = op541tSheetList.find(x => x.name === op541tSheetName) || op541tSheetList[0];
 
   // What this visit's site type shows. Answers in a binder the type hides are
   // kept on the visit but left out of every count, report and export.
@@ -5434,9 +5045,14 @@ function SurveyPrepApp() {
   // An uploaded self-audit always keeps its tab, whatever the type says.
   const showOp541  = !isTransfillOnly || op541Sections.length > 0;
   const showOp541t = siteTypeOf(meta) !== "regular" || op541tSections.length > 0;
+  // Transfills use their own version of the JC 427. As above, a form with
+  // something on it stays put whatever the type says.
+  const showJc427  = !isTransfillOnly || jc427Slots.length > 0;
+  const showJc427t = showOp541t || personnelSlots.length > 0;
   const firstTab = SECTIONS.findIndex(s => showsSection(s, meta));
   const isTabHidden = idx => idx < SECTIONS.length ? !showsSection(SECTIONS[idx], meta)
-    : idx === TAB.op541 ? !showOp541 : idx === TAB.op541t ? !showOp541t : false;
+    : idx === TAB.op541 ? !showOp541 : idx === TAB.op541t ? !showOp541t
+    : idx === TAB.jc427 ? !showJc427 : idx === TAB.jc427t ? !showJc427t : false;
   const activeTabHidden = isTabHidden(activeTab);
   useEffect(() => { if (activeTabHidden) setActiveTab(firstTab); }, [activeTabHidden, firstTab]);
 
@@ -5477,14 +5093,14 @@ function SurveyPrepApp() {
     const loc = locationLabel(meta, rosterByLawson);
     const dateStr = (meta.date || "").replace(/\//g, "-");
     const prevTitle = document.title;
-    document.title = `${loc} - JC 427 Personnel Records Report${dateStr ? ` - ${dateStr}` : ""}`;
+    document.title = `${loc} - ${isJc427tTab ? "JC 427 Transfill" : "JC 427"} Personnel Records Report${dateStr ? ` - ${dateStr}` : ""}`;
     const restoreTitle = () => { document.title = prevTitle; window.removeEventListener("afterprint", restoreTitle); };
     window.addEventListener("afterprint", restoreTitle);
     window.print();
     setTimeout(restoreTitle, 5000);
   }
   function downloadJC427Report() {
-    if (!downloadJC427ReportHtml(jc427ReportRef.current, meta, locationLabel(meta, rosterByLawson))) {
+    if (!downloadJC427ReportHtml(jc427ReportRef.current, meta, locationLabel(meta, rosterByLawson), isJc427tTab ? "JC 427 Transfill" : "JC 427")) {
       alert("The report hasn't finished rendering yet — try again in a moment.");
     }
   }
@@ -5521,6 +5137,10 @@ function SurveyPrepApp() {
   function expiredCheckReview() {
     const first = expiredCheck?.[0];
     setExpiredCheck(null);
+    if (first?.tab === "op541t") {
+      const sec = op541tSections.find(x => x.items.some(it => expiredFormKey("op541t", it.key) === first.key));
+      if (sec) setOp541tSheetName(sec.items[0].sheetName);
+    }
     if (first) goTab(first.tab === "op541t" ? TAB.op541t : TAB.op541);
   }
   // The Team Planner is its own module rather than a checklist tab — it has
@@ -5580,7 +5200,7 @@ function SurveyPrepApp() {
     const findings = buildAfterVisitFindings({
       meta, states, comments, itemDates, op541Sections, op541States, op541Comments,
       op541tSections, op541tStates, op541tComments, op541VehicleInfo,
-      personnelSlots, personnelItems, personnelAnswers, personnelComments,
+      personnelSlots, personnelItems, personnelAnswers, personnelDates, personnelComments,
       jc427Slots, jc427Items, jc427Answers, jc427Dates, jc427Comments,
     });
     const followUpDisplay = meta.followUpDate
@@ -5636,7 +5256,8 @@ function SurveyPrepApp() {
   const okBadge   = k => tabBadge(k, T.successBg, T.success, "✓");
   const doneBadge = (st, k) => (st.no === 0 && st.pending === 0 ? [okBadge(k)] : []);
 
-  const jc427Stats = jc427TemplateStatus === "ready" ? getJC427Stats() : null;
+  const jc427Stats = jc427TemplateStatus === "ready" ? personnelStats(jc427Slots, jc427Items, jc427Answers, jc427Dates) : null;
+  const jc427tStats = personnelStats(personnelSlots, personnelItems, personnelAnswers, personnelDates);
 
   const tabDefs = [
     ...SECTIONS.map((s, i) => {
@@ -5680,6 +5301,14 @@ function SurveyPrepApp() {
         ...(jc427Stats && jc427Stats.expired > 0  ? [tabBadge("ex", T.errorBg, T.error, `⏰ ${jc427Stats.expired}`)] : []),
         ...(jc427Stats && jc427Stats.expiring > 0 ? [tabBadge("eg", T.warningBg, T.warning, `⏰ ${jc427Stats.expiring}`)] : []),
         ...(jc427Stats && jc427Stats.no === 0 && jc427Stats.expired === 0 && jc427Stats.expiring === 0 ? [okBadge("ok")] : []),
+      ],
+    },
+    {
+      idx: TAB.jc427t, label: "JC 427 Transfill", progress: null, group: "Self-Audits & Personnel",
+      badges: [
+        ...(jc427tStats.no > 0       ? [tabBadge("no", T.errorBg, T.error, jc427tStats.no)] : []),
+        ...(jc427tStats.expired > 0  ? [tabBadge("ex", T.errorBg, T.error, `⏰ ${jc427tStats.expired}`)] : []),
+        ...(jc427tStats.expiring > 0 ? [tabBadge("eg", T.warningBg, T.warning, `⏰ ${jc427tStats.expiring}`)] : []),
       ],
     },
     { idx: TAB.policy,   label: "Policy Dates",     progress: null, badges: [], group: "Reference" },
@@ -6621,9 +6250,10 @@ function SurveyPrepApp() {
                     </div>
                   </div>
                   <div style={{ padding: "16px 24px" }}>
-                    {op541tSections.map((section, si) => {
-                      const showSheetHeader = si === 0 || op541tSections[si - 1].sheetLabel !== section.sheetLabel;
-                      const isVehicleSheet = section.sheetLabel.startsWith("Vehicle") || section.sheetLabel.startsWith("Unit");
+                    <Op541tSheetPicker sheets={op541tSheetList} active={op541tSheet} states={op541tStates} onPick={setOp541tSheetName} />
+                    {(op541tSheet?.sections || []).map((section, si) => {
+                      const showSheetHeader = si === 0;
+                      const isVehicleSheet = op541tSheet.isVehicle;
                       const vInfo = op541VehicleInfo[section.sheetLabel] || { pstName: "", vehicleNum: "" };
                       const setVInfo = (field, val) => setOp541VehicleInfo(prev => ({
                         ...prev,
@@ -6632,8 +6262,8 @@ function SurveyPrepApp() {
                       return (
                         <div key={si} style={{ marginBottom: 20 }}>
                           {showSheetHeader && (
-                            <div style={{ background: BRAND, color: "#fff", padding: "10px 16px", marginBottom: 8, borderRadius: 6, fontWeight: 700, fontSize: 14, letterSpacing: "0.04em", marginTop: si > 0 ? 24 : 0, display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-                              <span>{section.sheetLabel}</span>
+                            <div style={{ background: isVehicleSheet ? T.tealDeep : BRAND, color: "#fff", padding: "10px 16px", marginBottom: 8, borderRadius: 6, fontWeight: 700, fontSize: 14, letterSpacing: "0.04em",  display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+                              <span>{isVehicleSheet ? `Vehicle Review — ${op541tSheet.title}` : `${op541tSheet.title} Review`}</span>
                               {isVehicleSheet && (
                                 <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
                                   <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
@@ -6723,22 +6353,6 @@ function SurveyPrepApp() {
                         </div>
                       );
                     })}
-                    {personnelItems.length > 0 && (
-                      <PersonnelRecordsPanel
-                        slots={personnelSlots}
-                        items={personnelItems}
-                        answers={personnelAnswers}
-                        setAnswers={setPersonnelAnswers}
-                        dates={personnelDates}
-                        setDates={setPersonnelDates}
-                        comments={personnelComments}
-                        setComments={setPersonnelComments}
-                        onAddEmployee={addPersonnelEmployee}
-                        onRemoveEmployee={removePersonnelEmployee}
-                        onUpdateSlot={updatePersonnelSlot}
-                        canAddEmployee={personnelSlots.length < personnelSheetNames.length * PERSONNEL_EMPLOYEE_COLS.length}
-                      />
-                    )}
                   </div>
                 </div>
               )}
@@ -6810,6 +6424,48 @@ function SurveyPrepApp() {
               )}
             </div>
           )}
+          {/* JC 427 Transfill tab content — the OP 541T's Personnel Records tab.
+              The questions are built in; nothing has to be uploaded. */}
+          {isJc427tTab && (
+            <div>
+              <div style={{ padding: "10px 24px", background: T.gray50, borderBottom: `1px solid ${T.gray200}`, display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+                <span style={{ fontSize: 13, color: T.gray600 }}>The transfill version of the JC 427, from the Personnel Records tab of the OP 541T</span>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <button
+                    onClick={goJC427Report}
+                    disabled={personnelSlots.length === 0}
+                    title={personnelSlots.length === 0 ? "Add at least one employee first" : undefined}
+                    style={{ fontSize: 13, padding: "5px 12px", background: T.white, color: T.blue600, border: `1.5px solid ${T.blue600}`, borderRadius: 5, cursor: personnelSlots.length === 0 ? "not-allowed" : "pointer", fontWeight: 600, opacity: personnelSlots.length === 0 ? 0.5 : 1 }}>
+                    View Report
+                  </button>
+                  <button
+                    onClick={exportTransfillPersonnel}
+                    style={{ fontSize: 13, padding: "5px 12px", background: T.success, color: "#fff", border: "none", borderRadius: 5, cursor: "pointer", fontWeight: 600 }}>
+                    ⬇ Export JC 427 Transfill
+                  </button>
+                </div>
+              </div>
+              <div style={{ padding: "16px 24px" }}>
+                <JC427Panel
+                  key="transfill"
+                  transfill
+                  slots={personnelSlots}
+                  items={personnelItems}
+                  answers={personnelAnswers}
+                  setAnswers={setPersonnelAnswers}
+                  dates={personnelDates}
+                  setDates={setPersonnelDates}
+                  comments={personnelComments}
+                  setComments={setPersonnelComments}
+                  onAddEmployee={addPersonnelEmployee}
+                  onRemoveEmployee={removePersonnelEmployee}
+                  onUpdateSlot={updatePersonnelSlot}
+                  onViewReport={goJC427Report}
+                  canAddEmployee={personnelSlots.length < TRANSFILL_PERSONNEL_CAPACITY}
+                />
+              </div>
+            </div>
+          )}
           {/* Policy Dates tab content */}
           {isPolicyTab && (
             <div style={{ padding: "20px 24px" }}>
@@ -6845,11 +6501,11 @@ function SurveyPrepApp() {
       {view === "jc427report" && (
         <div className="jc427-report-view" style={{ maxWidth: WIDTH_REPORT, margin: "0 auto", padding: "24px 16px 80px" }}>
           <div className="no-print" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16, flexWrap: "wrap", gap: 10 }}>
-            <button onClick={() => goTab(TAB.jc427)} style={{ ...btnOutline, display: "flex", alignItems: "center", gap: 6 }}>
-              ← Back to JC 427
+            <button onClick={() => goTab(isJc427tTab ? TAB.jc427t : TAB.jc427)} style={{ ...btnOutline, display: "flex", alignItems: "center", gap: 6 }}>
+              ← Back to {isJc427tTab ? "JC 427 Transfill" : "JC 427"}
             </button>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-              <button onClick={exportUpdatedJC427} style={{ ...btnPrimary, background: T.success }}>
+              <button onClick={isJc427tTab ? exportTransfillPersonnel : exportUpdatedJC427} style={{ ...btnPrimary, background: T.success }}>
                 Export Excel
               </button>
               <button onClick={downloadJC427Report} style={{ ...btnOutline, display: "flex", alignItems: "center", gap: 6 }}>
@@ -6862,7 +6518,9 @@ function SurveyPrepApp() {
           </div>
           <JC427Report
             rootRef={jc427ReportRef}
-            slots={jc427Slots} items={jc427Items} answers={jc427Answers} dates={jc427Dates} comments={jc427Comments}
+            {...(isJc427tTab
+              ? { transfill: true, slots: personnelSlots, items: personnelItems, answers: personnelAnswers, dates: personnelDates, comments: personnelComments }
+              : { slots: jc427Slots, items: jc427Items, answers: jc427Answers, dates: jc427Dates, comments: jc427Comments })}
             meta={meta}
           />
         </div>

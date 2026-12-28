@@ -9,7 +9,8 @@ import { describeSaveError, measureBytes, largestFields, formatBytes, findFirest
 import { importChunk, exportFailureMessage, registerServiceWorkerUpdater } from "./chunkRecovery";
 import { T, cardStyle, Icon, metaLabel, metaField, btnPrimary, btnOutline, BRAND } from "./theme";
 import { TREND_KEY, TRENDS_COLLECTION, loadTrendData, locationLabel, locationFileName } from "./trendData";
-import { itemDateKey, itemDateInfo, FREQ } from "./checklistDates";
+import { itemDateKey, itemDateInfo, autoAnswer, autoKey, isAutoMarked, FREQ, OUTDATED_NOTE } from "./checklistDates";
+import { op541DateItem } from "./op541Dates";
 import { SITE_TYPES, siteTypeOf, showsSection, TRANSFILL_SECTIONS, TRANSFILL_LOCATIONS, transfillRosterUpdate } from "./transfill";
 import { TRANSFILL_PERSONNEL_TEMPLATE_PATH, TRANSFILL_PERSONNEL_META, TRANSFILL_PERSONNEL_ITEMS, TRANSFILL_PERSONNEL_CAPACITY,
   transfillPersonnelOf, nextTransfillSlot, employeeNamesOn, addEmployeeNames, isPersonnelSheet } from "./transfillPersonnel";
@@ -747,15 +748,16 @@ function personnelFindings(visit) {
     const notes = migrateJC427Comments(comments, slots, items, answers, dates);
     items.forEach(item => slots.forEach(slot => {
       const key = jc427Key(item.id, slot);
-      let text = item.text;
+      let text = item.text, outdated = "";
       if (item.answerType === "yn") {
         if (answers[key] !== "no") return;
       } else {
         const status = getJC427ItemStatus(item.id, slot, dates);
         if (!isJC427DateFinding(status)) return;
         text = `${item.text} — ${jc427FindingSuffix(status)}`;
+        if (status === "red") outdated = OUTDATED_NOTE;
       }
-      out.push({ form, key, text, who: String(slot.name || "").trim() || `Employee (col ${slot.col})`, comment: jc427Comment(notes, item.id, slot) });
+      out.push({ form, key, text, who: String(slot.name || "").trim() || `Employee (col ${slot.col})`, comment: [outdated, jc427Comment(notes, item.id, slot)].filter(Boolean).join(" — ") });
     }));
   });
   return out;
@@ -767,9 +769,10 @@ function personnelFindings(visit) {
 function buildChecklistItems(visit) {
   const items = [];
   let n = 0;
-  const { states = {}, op541Sections = [], op541States = {}, op541Comments = {},
-          op541tSections = [], op541tStates = {}, op541tComments = {},
+  const { states = {}, op541Sections = [], op541States = {}, op541tSections = [], op541tStates = {},
           op541VehicleInfo = {} } = visit;
+  const op541Comments = op541Notes(op541Sections, visit.op541Comments, visit);
+  const op541tComments = op541Notes(op541tSections, visit.op541tComments, visit);
 
   SECTIONS.forEach((sec, si) => {
     const category = SECTION_TO_CHECKLIST_CATEGORY[sec.id];
@@ -837,9 +840,10 @@ function buildChecklistItems(visit) {
 function buildAfterVisitFindings(visit) {
   const out = [];
   const t = v => String(v ?? "").trim();
-  const { states = {}, op541Sections = [], op541States = {}, op541Comments = {},
-          op541tSections = [], op541tStates = {}, op541tComments = {},
+  const { states = {}, op541Sections = [], op541States = {}, op541tSections = [], op541tStates = {},
           op541VehicleInfo = {} } = visit;
+  const op541Comments = op541Notes(op541Sections, visit.op541Comments, visit);
+  const op541tComments = op541Notes(op541tSections, visit.op541tComments, visit);
 
   const selfAudit = (sections, stateMap, commentMap, idPrefix, form) => {
     sections.forEach(sec => {
@@ -1466,10 +1470,12 @@ async function writeTrendData(visitId, meta, locations, sections, states, commen
     });
 
     // OP 541
+    const op541N = op541Notes(op541Sections, op541Comments, { meta, itemDates });
+    const op541tN = op541Notes(op541tSections, op541tComments, { meta, itemDates });
     op541Sections.forEach(sec => {
       sec.items.forEach(item => {
         if (op541States[item.key] === "no") {
-          records.push({ ...base, section: `OP 541 — ${sec.sheetLabel}`, formRef: "OP 541", itemText: item.text, comment: op541Comments[item.key] || "", visitType: "op541" });
+          records.push({ ...base, section: `OP 541 — ${sec.sheetLabel}`, formRef: "OP 541", itemText: item.text, comment: op541N[item.key] || "", visitType: "op541" });
         }
       });
     });
@@ -1478,7 +1484,7 @@ async function writeTrendData(visitId, meta, locations, sections, states, commen
     op541tSections.forEach(sec => {
       sec.items.forEach(item => {
         if (op541tStates[item.key] === "no") {
-          records.push({ ...base, section: `OP 541T — ${sec.sheetLabel}`, formRef: "OP 541T", itemText: item.text, comment: op541tComments[item.key] || "", visitType: "op541t" });
+          records.push({ ...base, section: `OP 541T — ${sec.sheetLabel}`, formRef: "OP 541T", itemText: item.text, comment: op541tN[item.key] || "", visitType: "op541t" });
         }
       });
     });
@@ -1891,17 +1897,17 @@ const SECTIONS = [
     id: "morning", label: "Morning Meeting Binder", ref: "Binder 1 · OP 541 & OP 840",
     items: [
       { text: "Policy 1.1.25 Morning Meetings present" },
-      { text: "OP 843 Morning Meeting Checklist current and complete" },
-      { text: "OP 543 Morning Meeting Attendance Sheet on file" },
-      { text: "OP 519 Targeted Surveillance Log (current log) present" },
-      { text: "Separate OP 519 Employee Targeted Surveillance Log saved on LCM computer (confidential)", note: "Must be kept confidential on LCM computer, not in binder" },
+      { dates: ["recorded"], text: "OP 843 Morning Meeting Checklist current and complete" },
+      { dates: ["recorded"], text: "OP 543 Morning Meeting Attendance Sheet on file" },
+      { dates: ["recorded"], text: "OP 519 Targeted Surveillance Log (current log) present" },
+      { dates: ["recorded"], text: "Separate OP 519 Employee Targeted Surveillance Log saved on LCM computer (confidential)", note: "Must be kept confidential on LCM computer, not in binder" },
     ]
   },
   {
     id: "inservice", label: "In-Service Binder", ref: "Binder 2 · OP 541 & OP 840",
     items: [
       { text: "Policy 1.1.21 Educational In-Services present" },
-      { text: "OP 520 In-Service Attendance Record current" },
+      { dates: [{ freq: "recorded", label: "Latest in-service" }], text: "OP 520 In-Service Attendance Record current" },
       { dates: ["quarterly"], text: 'Quarterly "Safety Matters" newsletter filed' },
       { dates: ["monthly"], text: "Monthly safety meeting documentation present" },
       { dates: ["annual"], text: "Annual policy review completed and filed" },
@@ -1919,9 +1925,9 @@ const SECTIONS = [
       { text: "Policy 1.1.12 Medicare Supplier Standards" },
       { text: "Policy 6.5.10 Notice of Privacy Practices" },
       { text: "Patient Information Booklet (RHI 1000) with all required sections flagged", note: "Flag: Patient Rights, Delivery/Repair, Complaint Resolution, Financial/Billing, Terms of Agreement" },
-      { text: "Phone listing — business section of white pages or print Google page" },
+      { dates: [{ freq: "recorded", label: "Last printed" }], text: "Phone listing — business section of white pages or print Google page" },
       { dates: [{ freq: "annual", label: "300A last completed" }], text: "OSHA 300 Logs present" },
-      { text: "OP 201 Field Management Organizational Chart" },
+      { dates: ["asNeeded"], text: "OP 201 Field Management Organizational Chart" },
     ]
   },
   {
@@ -1934,11 +1940,11 @@ const SECTIONS = [
       { dates: ["semiannual"], text: "Tab 1 — JC 427 Personnel Records Review completed January and July" },
       { dates: [{ freq: "quarterly", label: "Latest report" }], text: "Tab 1 — Quarterly Patient Perception of Care reports" },
       { dates: [{ freq: "annual", label: "Latest report" }], text: "Tab 1 — Annual Referral Source Perception of Care report" },
-      { text: "Tab 1 — Infection Control Targeted Surveillance Logs (OP 519)" },
+      { dates: ["recorded"], text: "Tab 1 — Infection Control Targeted Surveillance Logs (OP 519)" },
       { dates: ["semiannual"], text: "Tab 1 — Semi-annual Infectious Disease Trending Reports (OP 542)" },
       { dates: ["annual"], text: "Tab 1 — Influenza Vaccination Data Collection (OP 752)" },
       { dates: ["quarterly"], text: "Tab 1 — Quarterly Don't Bug Me newsletter and OP 520 attendance record" },
-      { text: "Tab 1 — OP 201 Organizational Chart"}, 
+      { dates: ["asNeeded"], text: "Tab 1 — OP 201 Organizational Chart"}, 
       { text:  "Policy 1.1.2 Scope of Service" },
       { text: "Tab 1 — Key contact person documented on JC 436 for surveyor tracer selection" },
       { text: "Tab 2 — Emergency Preparedness: Policy 2.2.2" },
@@ -1956,10 +1962,10 @@ const SECTIONS = [
   {
     id: "sds", label: "SDS / Hazmat Binder", ref: "Binder 5 · JC 427, OP 541 & OP 840",
     items: [
-      { text: "RM 1232 Hazardous Chemical Inventory List" },
-      { text: "RM 1233 Site Specific Information Sheet" },
-      { text: "RM 1234 Hazard Communication Program Training Record (copy also in employee file)" },
-      { text: "RM 1238 PPE Hazard Assessment Form (copy also in employee file)" },
+      { dates: ["asNeeded"], text: "RM 1232 Hazardous Chemical Inventory List" },
+      { dates: ["asNeeded"], text: "RM 1233 Site Specific Information Sheet" },
+      { dates: [{ freq: "recorded", label: "Latest training" }], text: "RM 1234 Hazard Communication Program Training Record (copy also in employee file)" },
+      { dates: ["asNeeded"], text: "RM 1238 PPE Hazard Assessment Form (copy also in employee file)" },
       { text: "SDS on file for every hazardous chemical stored or used at location", note: "If location uses Rotech Transfill: Rotech O2 SDS (FDA 035 – Gas / FDA 036 – Liquid) must be in the binder" },
     ]
   },
@@ -2121,6 +2127,30 @@ const TAB_GROUPS = ["Checklist Binders", "Transfill Binders", "Patient Visit For
 // report, export and email shows for a finding.
 function commentWithDates(item, key, { meta, comments, itemDates }) {
   return [itemDateInfo(item, key, itemDates, meta?.date).text, comments?.[key]].filter(Boolean).join(" — ");
+}
+
+// The same for the OP 541 / 541T questions: every question's dates and comment,
+// keyed like the comments themselves.
+function op541Notes(sections, comments, visit) {
+  const out = {};
+  (sections || []).forEach(sec => sec.items.forEach(item => {
+    out[item.key] = commentWithDates(op541DateItem(item), item.key, { ...visit, comments });
+  }));
+  return out;
+}
+
+// What the export writes in the workbook's Comments column. That column can
+// already hold the location's own comment, which a date alone must not erase.
+function op541ExportNotes(sections, states, comments, visit) {
+  const notes = op541Notes(sections, comments, visit);
+  sections.forEach(sec => sec.items.forEach(item => {
+    const dates = itemDateInfo(op541DateItem(item), item.key, visit.itemDates, visit.meta?.date).text;
+    if (!dates) return;
+    if (states[item.key] === "na") notes[item.key] = comments[item.key] || "";
+    else if (!comments[item.key] && item.locComment)
+      notes[item.key] = item.locComment.includes(dates) ? item.locComment : `${item.locComment} — ${dates}`;
+  }));
+  return notes;
 }
 
 // One report line per binder / visit form the visit's site type shows.
@@ -3592,7 +3622,7 @@ function AuthGate({ children }) {
 
 // Date field(s) under a recurring checklist item, with whether each is current
 // as of the visit date.
-function ItemDates({ item, info, onChange }) {
+function ItemDates({ item, state, auto, info, onChange }) {
   if (!info.rows.length) return null;
   const color = { bad: T.error, soon: T.warning, ok: T.success };
   return (
@@ -3609,6 +3639,12 @@ function ItemDates({ item, info, onChange }) {
           {status.text && <span style={{ color: color[status.level], fontWeight: 600 }}>{status.text}</span>}
         </div>
       ))}
+      {info.outdated && (state !== "no" || auto) && (
+        <div style={{ fontSize: 12.5, color: T.gray700 }}>
+          {state === "no" ? "Marked N because the document is outdated."
+            : "This document is outdated. Mark N to put it on the location's follow-up list and in the emails."}
+        </div>
+      )}
     </div>
   );
 }
@@ -3987,24 +4023,51 @@ function SurveyPrepApp() {
     return { yes, no, na, pending, overdue, total: SECTIONS[si].items.length };
   }
 
+  // Dates on an OP 541 / 541T question share the binders' itemDates map; the
+  // question's own key ("op-12", "op541t-12") keeps them apart.
+  const op541DateInfo = item => itemDateInfo(op541DateItem(item), item.key, itemDates, meta.date);
+  // Stores a date and, when it shows the document is outdated, answers N.
+  // setAnswer(key, value) writes to whichever answers the item belongs to.
+  const setItemDate = (item, key, state, comment, setAnswer) => (spec, slot, v) => {
+    const change = { [itemDateKey(key, spec, slot)]: v };
+    const auto = autoAnswer(item, key, { ...itemDates, ...change }, meta.date, state, comment);
+    if (auto) {
+      change[autoKey(key)] = auto.marker;
+      if (auto.state !== state) setAnswer(key, auto.state);
+    }
+    setItemDates(p => ({ ...p, ...change }));
+  };
+  // Tapping N on an item a date already marked N confirms it, where a second
+  // tap would normally clear the answer. True when that's what happened.
+  const confirmedAutoN = (key, v, state) => {
+    if (v !== "no" || state !== "no" || !isAutoMarked(key, itemDates)) return false;
+    setItemDates(p => ({ ...p, [autoKey(key)]: "off" }));
+    return true;
+  };
+  const setBinderAnswer = (key, v) => setForm(p => ({ ...p, states: { ...p.states, [key]: v } }));
+  const setOp541Answer  = (key, v) => setOp541States(p => ({ ...p, [key]: v }));
+  const setOp541tAnswer = (key, v) => setOp541tStates(p => ({ ...p, [key]: v }));
+
   function getOp541Stats() {
-    let yes = 0, no = 0, na = 0, pending = 0, mismatch = 0;
+    let yes = 0, no = 0, na = 0, pending = 0, mismatch = 0, overdue = 0;
     op541Sections.forEach(sec => sec.items.forEach(item => {
       const s = op541States[item.key];
       if (s === "yes") yes++; else if (s === "no") no++; else if (s === "na") na++; else pending++;
+      if (s !== "na" && op541DateInfo(item).flagged) overdue++;
       if (s && item.locAns && ((item.locAns === "Y" && s === "no") || (item.locAns === "N" && s === "yes"))) mismatch++;
     }));
-    return { yes, no, na, pending, mismatch };
+    return { yes, no, na, pending, mismatch, overdue };
   }
 
   function getOp541tStats() {
-    let yes = 0, no = 0, na = 0, pending = 0, mismatch = 0;
+    let yes = 0, no = 0, na = 0, pending = 0, mismatch = 0, overdue = 0;
     op541tSections.forEach(sec => sec.items.forEach(item => {
       const s = op541tStates[item.key];
       if (s === "yes") yes++; else if (s === "no") no++; else if (s === "na") na++; else pending++;
+      if (s !== "na" && op541DateInfo(item).flagged) overdue++;
       if (s && item.locAns && ((item.locAns === "Y" && s === "no") || (item.locAns === "N" && s === "yes"))) mismatch++;
     }));
-    return { yes, no, na, pending, mismatch };
+    return { yes, no, na, pending, mismatch, overdue };
   }
 
   function personnelStats(slots, items, answers, dates) {
@@ -4029,6 +4092,14 @@ function SurveyPrepApp() {
     const expiredForm = (tab, item) => isExpiredProductsItem(item.text)
       ? (formStatus[expiredFormKey(tab, item.key)] || "pending") : null;
     const data = buildSectionLines({ meta, states, comments, itemDates, tabComments, tabPatientInfo });
+    const op541N = op541Notes(op541Sections, op541Comments, { meta, itemDates });
+    const op541tN = op541Notes(op541tSections, op541tComments, { meta, itemDates });
+    // Compliant, but with a comment or a date that says otherwise: an observation.
+    const isObservation = (item, notes) => notes[item.key] || op541DateInfo(item).flagged;
+    const compliantLine = item => {
+      const dates = op541DateInfo(item).text;
+      return { text: dates ? `${item.text} (${dates})` : item.text };
+    };
 
     op541Sections.forEach(sec => {
       const vInfo = op541VehicleInfo[sec.sheetLabel] || {};
@@ -4036,7 +4107,7 @@ function SurveyPrepApp() {
         .filter(item => op541States[item.key] === "no")
         .map(item => ({
           text: item.text,
-          comment: op541Comments[item.key],
+          comment: op541N[item.key],
           type: "no",
           mismatch: item.locAns === "Y",
           expiredForm: expiredForm("op541", item),
@@ -4046,11 +4117,11 @@ function SurveyPrepApp() {
       const na  = sec.items.filter(item => op541States[item.key] === "na").length;
       const pending = sec.items.filter(item => !op541States[item.key]).length;
       const observations = sec.items
-        .filter(item => op541States[item.key] === "yes" && op541Comments[item.key])
-        .map(item => ({ text: item.text, comment: op541Comments[item.key] }));
+        .filter(item => op541States[item.key] === "yes" && isObservation(item, op541Comments))
+        .map(item => ({ text: item.text, comment: op541N[item.key] }));
       const compliantItems = sec.items
-        .filter(item => op541States[item.key] === "yes" && !op541Comments[item.key])
-        .map(item => ({ text: item.text }));
+        .filter(item => op541States[item.key] === "yes" && !isObservation(item, op541Comments))
+        .map(compliantLine);
       data.push({
         label: `OP 541 — ${sec.sheetLabel}${sec.label ? " / " + sec.label : ""}`,
         ref: "OP 541 Location Readiness Tool",
@@ -4068,7 +4139,7 @@ function SurveyPrepApp() {
         .filter(item => op541tStates[item.key] === "no")
         .map(item => ({
           text: item.text,
-          comment: op541tComments[item.key],
+          comment: op541tN[item.key],
           type: "no",
           mismatch: item.locAns === "Y",
           expiredForm: expiredForm("op541t", item),
@@ -4078,11 +4149,11 @@ function SurveyPrepApp() {
       const na  = sec.items.filter(item => op541tStates[item.key] === "na").length;
       const pending = sec.items.filter(item => !op541tStates[item.key]).length;
       const observations = sec.items
-        .filter(item => op541tStates[item.key] === "yes" && op541tComments[item.key])
-        .map(item => ({ text: item.text, comment: op541tComments[item.key] }));
+        .filter(item => op541tStates[item.key] === "yes" && isObservation(item, op541tComments))
+        .map(item => ({ text: item.text, comment: op541tN[item.key] }));
       const compliantItems = sec.items
-        .filter(item => op541tStates[item.key] === "yes" && !op541tComments[item.key])
-        .map(item => ({ text: item.text }));
+        .filter(item => op541tStates[item.key] === "yes" && !isObservation(item, op541tComments))
+        .map(compliantLine);
       data.push({
         label: `OP 541T — ${sec.sheetLabel}${sec.label ? " / " + sec.label : ""}`,
         ref: "OP 541T Transfill Location Readiness Tool",
@@ -4103,10 +4174,11 @@ function SurveyPrepApp() {
       const wb = XLSX.read(buf, { type: "array" });
       const allSections = [];
       const skippedSheets = [];
+      const NOT_QUESTIONS = ["Formula", "Instructions"];
       let globalIdx = 0;
 
       for (const sheetName of wb.SheetNames) {
-        if (sheetName === "Formula") continue;
+        if (NOT_QUESTIONS.includes(sheetName)) continue;
 
         const ws = wb.Sheets[sheetName];
         const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: "" });
@@ -4201,7 +4273,7 @@ function SurveyPrepApp() {
       setOp541FileName(file.name);
 
       if (skippedSheets.length > 0) {
-        const parsedCount = wb.SheetNames.length - skippedSheets.length - (wb.SheetNames.includes("Formula") ? 1 : 0);
+        const parsedCount = wb.SheetNames.length - skippedSheets.length - wb.SheetNames.filter(n => NOT_QUESTIONS.includes(n)).length;
         alert(`Uploaded — parsed ${parsedCount} sheet(s) successfully.\n\nCouldn't find a "LOCATION" column header on ${skippedSheets.length} sheet(s), so they were skipped: ${skippedSheets.join(", ")}.\n\nIf that sheet should have data, check its header row matches the expected format.`);
       }
     } catch {
@@ -4220,7 +4292,7 @@ function SurveyPrepApp() {
     }
 
     try {
-      const { buffer, cellsWritten, sheetsWritten } = await writeBackToOriginalWorkbook(op541BufferBytes, op541Sections, op541States, op541Comments, buildVehicleWrites(op541Sections, op541VehicleInfo, { name: { row: 4, col: 2 }, num: { row: 5, col: 2 } }));
+      const { buffer, cellsWritten, sheetsWritten } = await writeBackToOriginalWorkbook(op541BufferBytes, op541Sections, op541States, op541ExportNotes(op541Sections, op541States, op541Comments, { meta, itemDates }), buildVehicleWrites(op541Sections, op541VehicleInfo, { name: { row: 4, col: 2 }, num: { row: 5, col: 2 } }));
       const blob = new Blob([buffer], { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -4254,7 +4326,7 @@ function SurveyPrepApp() {
 
     try {
       const { buffer, cellsWritten, sheetsWritten } = await writeBackToOriginalWorkbook(
-        op541tBufferBytes, op541tSections, op541tStates, op541tComments,
+        op541tBufferBytes, op541tSections, op541tStates, op541ExportNotes(op541tSections, op541tStates, op541tComments, { meta, itemDates }),
         // Vehicle # goes in D5, beside the form's own UNIT NUMBER label. The
         // form has no spot for a driver, so the name goes in the empty A2.
         buildVehicleWrites(op541tSections, op541VehicleInfo, { name: { row: 2, col: 1 }, num: { row: 5, col: 4 } })
@@ -4721,10 +4793,12 @@ function SurveyPrepApp() {
     });
 
     // OP 541 sheets
+    const op541N = op541Notes(op541Sections, op541Comments, { meta, itemDates });
+    const op541tN = op541Notes(op541tSections, op541tComments, { meta, itemDates });
     op541Sections.forEach(sec => {
       const issues = sec.items.flatMap(item => {
         if (op541States[item.key] === "no")
-          return [{ text: item.text, comment: op541Comments[item.key] || "", mismatch: item.locAns === "Y", rowKey: `op541:${item.key}` }];
+          return [{ text: item.text, comment: op541N[item.key] || "", mismatch: item.locAns === "Y", rowKey: `op541:${item.key}` }];
         return [];
       });
       if (issues.length > 0)
@@ -4735,7 +4809,7 @@ function SurveyPrepApp() {
     op541tSections.forEach(sec => {
       const issues = sec.items.flatMap(item => {
         if (op541tStates[item.key] === "no")
-          return [{ text: item.text, comment: op541tComments[item.key] || "", mismatch: item.locAns === "Y", rowKey: `op541t:${item.key}` }];
+          return [{ text: item.text, comment: op541tN[item.key] || "", mismatch: item.locAns === "Y", rowKey: `op541t:${item.key}` }];
         return [];
       });
       if (issues.length > 0)
@@ -5278,6 +5352,7 @@ function SurveyPrepApp() {
       badges: [
         ...(!op541FileName ? [<span key="up" style={{ fontSize: 11, color: T.gray500, marginLeft: 6 }}>+ Upload</span>] : []),
         ...(op541FileName && op541Stats.no > 0 ? [tabBadge("no", T.errorBg, T.error, op541Stats.no)] : []),
+        ...(op541Stats.overdue > 0 ? [tabBadge("od", T.warningBg, T.warning, `⏰ ${op541Stats.overdue}`)] : []),
         ...(op541FileName && op541Stats.mismatch > 0 ? [tabBadge("mm", T.warningBg, T.warning, `⚠ ${op541Stats.mismatch}`)] : []),
         ...(op541FileName ? doneBadge(op541Stats, "ok") : []),
       ],
@@ -5288,6 +5363,7 @@ function SurveyPrepApp() {
       badges: [
         ...(!op541tFileName ? [<span key="up" style={{ fontSize: 11, color: T.gray500, marginLeft: 6 }}>+ Upload</span>] : []),
         ...(op541tFileName && op541tStats.no > 0 ? [tabBadge("no", T.errorBg, T.error, op541tStats.no)] : []),
+        ...(op541tStats.overdue > 0 ? [tabBadge("od", T.warningBg, T.warning, `⏰ ${op541tStats.overdue}`)] : []),
         ...(op541tFileName && op541tStats.mismatch > 0 ? [tabBadge("mm", T.warningBg, T.warning, `⚠ ${op541tStats.mismatch}`)] : []),
         ...(op541tFileName ? doneBadge(op541tStats, "ok") : []),
       ],
@@ -5913,7 +5989,12 @@ function SurveyPrepApp() {
               )}
               <div style={{ display: "flex", gap: 10, marginBottom: 16, flexWrap: "wrap" }}>
                 {[["yes", "Compliant"], ["no", "Issue"], ["na", "N/A"]].map(([v, l]) => (
-                  <button key={v} onClick={() => sec.items.forEach((_, ii) => setState(`${activeTab}-${ii}`, v))}
+                  <button key={v} onClick={() => sec.items.forEach((item, ii) => {
+                    const key = `${activeTab}-${ii}`;
+                    // "Mark all Compliant" leaves an outdated document as an issue.
+                    if (v === "yes" && itemDateInfo(item, key, itemDates, meta.date).outdated) setBinderAnswer(key, "no");
+                    else if (!confirmedAutoN(key, v, states[key])) setState(key, v);
+                  })}
                     style={{ fontSize: 13, padding: "6px 14px", border: `1.5px solid ${STATUS_COLORS[v].text}`, background: STATUS_COLORS[v].bg, color: STATUS_COLORS[v].text, borderRadius: T.radiusPill, cursor: "pointer", fontWeight: 600, fontFamily: "inherit" }}>
                     Mark all {l}
                   </button>
@@ -5923,7 +6004,6 @@ function SurveyPrepApp() {
               {sec.items.map((item, ii) => {
                 const key = `${activeTab}-${ii}`;
                 const state = states[key];
-                const setDate = (spec, slot, v) => setItemDates(p => ({ ...p, [itemDateKey(key, spec, slot)]: v }));
                 return (
                   <div key={ii}>
                   {item.group && <div style={{ fontSize: 13, fontWeight: 700, color: T.blue600, textTransform: "uppercase", letterSpacing: "0.05em", margin: ii ? "22px 0 8px" : "0 0 8px" }}>{item.group}</div>}
@@ -5943,7 +6023,7 @@ function SurveyPrepApp() {
                               {[item.policy && `Policy ${item.policy}`, item.freq].filter(Boolean).join(" · ")}
                             </div>
                           )}
-                          {state !== "na" && <ItemDates item={item} info={itemDateInfo(item, key, itemDates, meta.date)} onChange={setDate} />}
+                          {state !== "na" && <ItemDates item={item} state={state} info={itemDateInfo(item, key, itemDates, meta.date)} auto={isAutoMarked(key, itemDates)} onChange={setItemDate(item, key, state, comments[key], setBinderAnswer)} />}
                           {(() => {
                             const matches = getPolicyMatches(`${item.text} ${item.policy || ""}`, policyDates);
                             if (!matches.length) return null;
@@ -5964,7 +6044,7 @@ function SurveyPrepApp() {
                         </div>
                         <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
                           {["yes", "no", "na"].map(v => (
-                            <button key={v} onClick={() => setState(key, v)} aria-label={STATUS_COLORS[v].aria} aria-pressed={state === v} style={{
+                            <button key={v} onClick={() => confirmedAutoN(key, v, state) || setState(key, v)} aria-label={STATUS_COLORS[v].aria} aria-pressed={state === v} style={{
                               width: 40, height: 34, fontSize: 12.5, fontWeight: 700,
                               border: `1.5px solid ${state === v ? STATUS_COLORS[v].border : T.gray200}`,
                               background: state === v ? STATUS_COLORS[v].bg : T.white,
@@ -6138,6 +6218,7 @@ function SurveyPrepApp() {
                                       <span style={{ fontSize: 14, color: T.ink, lineHeight: 1.5 }}>{item.text}</span>
                                       {item.locComment && <div style={{ fontSize: 12, color: T.gray500, marginTop: 3 }}>{item.locComment}</div>}
                                       {isVehicleSdsItem(item.text, isVehicleSheet) && <VehicleSdsNote />}
+                                      {s !== "na" && <ItemDates item={item} state={s} info={op541DateInfo(item)} auto={isAutoMarked(item.key, itemDates)} onChange={setItemDate(op541DateItem(item), item.key, s, op541Comments[item.key], setOp541Answer)} />}
                                     </div>
                                     <div style={{ display: "flex", gap: 8, alignItems: "center", flexShrink: 0 }}>
                                       <span style={{
@@ -6151,7 +6232,7 @@ function SurveyPrepApp() {
                                       {mismatch && <span title="Mismatch with location self-audit" style={{ color: T.warning, fontSize: 16, fontWeight: 700 }}>⚠</span>}
                                       <div style={{ display: "flex", gap: 4 }}>
                                         {["yes", "no", "na"].map(v => (
-                                          <button key={v} onClick={() => setOp541States(p => ({ ...p, [item.key]: p[item.key] === v ? null : v }))} aria-label={STATUS_COLORS[v].aria} aria-pressed={s === v} style={{
+                                          <button key={v} onClick={() => confirmedAutoN(item.key, v, s) || setOp541States(p => ({ ...p, [item.key]: p[item.key] === v ? null : v }))} aria-label={STATUS_COLORS[v].aria} aria-pressed={s === v} style={{
                                             width: 40, height: 34, fontSize: 12.5, fontWeight: 700,
                                             border: `1.5px solid ${s === v ? STATUS_COLORS[v].border : T.gray200}`,
                                             background: s === v ? STATUS_COLORS[v].bg : T.white,
@@ -6309,6 +6390,7 @@ function SurveyPrepApp() {
                                       <span style={{ fontSize: 14, color: T.ink, lineHeight: 1.5 }}>{item.text}</span>
                                       {item.locComment && <div style={{ fontSize: 12, color: T.gray500, marginTop: 3 }}>{item.locComment}</div>}
                                       {isVehicleSdsItem(item.text, isVehicleSheet) && <VehicleSdsNote />}
+                                      {s !== "na" && <ItemDates item={item} state={s} info={op541DateInfo(item)} auto={isAutoMarked(item.key, itemDates)} onChange={setItemDate(op541DateItem(item), item.key, s, op541tComments[item.key], setOp541tAnswer)} />}
                                     </div>
                                     <div style={{ display: "flex", gap: 8, alignItems: "center", flexShrink: 0 }}>
                                       <span style={{
@@ -6322,7 +6404,7 @@ function SurveyPrepApp() {
                                       {mismatch && <span title="Mismatch with location self-audit" style={{ color: T.warning, fontSize: 16, fontWeight: 700 }}>⚠</span>}
                                       <div style={{ display: "flex", gap: 4 }}>
                                         {["yes", "no", "na"].map(v => (
-                                          <button key={v} onClick={() => setOp541tStates(p => ({ ...p, [item.key]: p[item.key] === v ? null : v }))} aria-label={STATUS_COLORS[v].aria} aria-pressed={s === v} style={{
+                                          <button key={v} onClick={() => confirmedAutoN(item.key, v, s) || setOp541tStates(p => ({ ...p, [item.key]: p[item.key] === v ? null : v }))} aria-label={STATUS_COLORS[v].aria} aria-pressed={s === v} style={{
                                             width: 40, height: 34, fontSize: 12.5, fontWeight: 700,
                                             border: `1.5px solid ${s === v ? STATUS_COLORS[v].border : T.gray200}`,
                                             background: s === v ? STATUS_COLORS[v].bg : T.white,

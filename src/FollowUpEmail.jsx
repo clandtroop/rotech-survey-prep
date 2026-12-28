@@ -1,8 +1,9 @@
 import { useState, useRef, useEffect } from "react";
 import { T, cardStyle, Icon, metaLabel, metaField, btnPrimary, btnOutline } from "./theme";
 import { importChunk } from "./chunkRecovery";
+import { saysOutdated } from "./checklistDates";
 import {
-  clean, esc, paragraphsHtml, infoGridHtml, signatureHtml, EmailOutputCard,
+  clean, esc, paragraphsHtml, outdatedBoxHtml, infoGridHtml, signatureHtml, EmailOutputCard,
   findingText, TextBlock, FindingRow, CustomRow, AddCustomButton, PickerCategory, AddCategoryRow,
   smallBtn,
 } from "./emailKit";
@@ -243,6 +244,7 @@ function defaultTexts(p, allClear) {
     greeting: `Thank you for taking the time to walk through ${loc} with me today — I appreciate you and your team making the call a priority.`,
     summaryIntro: "Below is a summary of where things stand following our call, based on the follow-up tracker we worked through together.",
     outstandingIntro: "Still outstanding — please close these out:",
+    outdated: "Some of the remaining items are outdated documents. Please add the most recent documentation for each one and let me know once it is in place.",
     allClear: n
       ? `Every item from the visit has been addressed. ${n} ${one ? "item was" : "items were"} reported complete and still ${one ? "needs" : "need"} to be verified — please keep the supporting documentation on hand so I can confirm ${one ? "it" : "them"}.`
       : "Every item from the visit has been corrected and verified. Nothing further is required from your team at this time.",
@@ -288,7 +290,7 @@ function buildBlocks(categories, d) {
 // own stylesheet cannot leak into a message that will live in Outlook. Styles
 // are written inline for the same reason.
 
-function buildEmailHtml({ p, blocks, allClear, txt, form, signature, checklistUrl }) {
+function buildEmailHtml({ p, blocks, allClear, txt, form, signature, checklistUrl, anyOutdated }) {
   const P = html => `<p style="font-size:14.5px;margin:0 0 16px;">${html}</p>`;
   const paras = text => paragraphsHtml(text).map(P).join("");
   // A white text card, left out altogether when its text has been cleared.
@@ -379,6 +381,7 @@ function buildEmailHtml({ p, blocks, allClear, txt, form, signature, checklistUr
   </div>
 
   ${body}
+  ${anyOutdated ? outdatedBoxHtml(txt("outdated")) : ""}
   ${checklist}
 
   ${card(paras(txt("encouragement")), "border-radius:8px;")}
@@ -456,6 +459,8 @@ export default function FollowUpEmail({ signature, setSignature, findChecklist, 
   const d = draft;
   const categories = parsed ? groupCategories(parsed, d) : [];
   const blocks = buildBlocks(categories, d);
+  // Only what this email lists. A tracker finding keeps counting after it is reworded.
+  const anyOutdated = categories.some(c => c.findings.some(f => !d.unpicked[f.id] && saysOutdated(findingText(f))));
   const allClear = !!parsed && parsed.outstanding === 0 && blocks.length === 0;
   const defaults = parsed ? defaultTexts(parsed, allClear) : {};
   const txt = k => (has(d.text, k) ? d.text[k] : defaults[k]);
@@ -467,7 +472,7 @@ export default function FollowUpEmail({ signature, setSignature, findChecklist, 
   const checklistUrl = lookupStatus === "found" ? lookup.url : clean(form.checklist);
   const canGenerate = lookupStatus === "missing" && !!onGenerate && visitId === openVisitId;
 
-  const html = parsed ? buildEmailHtml({ p: parsed, blocks, allClear, txt, form, signature, checklistUrl }) : "";
+  const html = parsed ? buildEmailHtml({ p: parsed, blocks, allClear, txt, form, signature, checklistUrl, anyOutdated }) : "";
 
   // ── draft edits ──
   const update = fn => setDraft(prev => fn(prev));
@@ -762,6 +767,7 @@ export default function FollowUpEmail({ signature, setSignature, findChecklist, 
                 {[
                   ["summaryIntro", "Summary lead-in", true],
                   ["outstandingIntro", "Outstanding list lead-in", blocks.length > 0],
+                  ["outdated", "Outdated documents note", anyOutdated],
                   ["allClear", "All-clear message", allClear],
                   ["checklistNote", "Follow-Up Checklist note", !!checklistUrl],
                   ["encouragement", "Encouragement", true],

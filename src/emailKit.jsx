@@ -94,6 +94,14 @@ export const smallBtn = { ...btnOutline, padding: "4px 10px", fontSize: 12 };
 export const checkbox = { marginTop: 2, width: 16, height: 16, flexShrink: 0, accentColor: T.blue600, cursor: "pointer" };
 const textareaStyle = { ...metaField, fontSize: 13.5, lineHeight: 1.45, resize: "vertical", minHeight: 44 };
 
+// The note both emails show when a finding is an outdated document. Clearing its
+// text leaves it out.
+export const outdatedBoxHtml = text => clean(text) ? `
+  <div style="background:#fdf3dc;border:1px solid #f0d68a;border-radius:8px;padding:14px 20px;margin:20px 0;">
+    <div style="font-size:11.5px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;color:#8a5a10;margin-bottom:3px;">Outdated Documents</div>
+    ${paragraphsHtml(text).map((t, i) => `<div style="font-size:14px;color:#24303d;${i ? "margin-top:8px;" : ""}">${t}</div>`).join("")}
+  </div>` : "";
+
 // A finding's wording in the email until the specialist rewrites it.
 export const findingText = f => [f.prefix, f.text, f.comment].map(clean).filter(Boolean).join(" — ");
 

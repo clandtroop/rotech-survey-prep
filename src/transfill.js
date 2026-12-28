@@ -80,8 +80,7 @@ export const TRANSFILL_SECTIONS = [
 
 // Transfill sites from the accreditation team's location list. Transfills are
 // run by district, not area: the district goes in areaCode as D1 / D2 and the
-// district manager in areaManager. Helena (603810) isn't in the district file,
-// so it still has its area.
+// district manager in areaManager.
 const row = (lawson, name, city, state, region, areaCode, areaManager, hco = "") =>
   ({ lawson, name, city, state, region, areaCode, areaManager, hco, siteType: "transfill" });
 export const TRANSFILL_LOCATIONS = [
@@ -94,7 +93,7 @@ export const TRANSFILL_LOCATIONS = [
   row("9980", "Rotech", "Orlando", "FL", "R5", "D2", "Cody Shook", "330862"),
   row("125110", "Respiratory Medical Equipment of GA", "Valdosta", "GA", "R5", "D2", "Cody Shook", "330862"),
   row("624710", "Professional Respiratory Home Health", "San Marcos", "TX", "R6", "D2", "Cody Shook", "342247"),
-  row("164910", "VitalCare Health Services", "Reno", "NV", "R6", "D2", "Sean Smith", "342247"),
+  row("164910", "VitalCare Health Services", "Reno", "NV", "R6", "D1", "Sean Smith", "342247"),
   row("63010", "Roswell Home Medical", "Albuquerque", "NM", "R6", "D1", "Sean Smith", "342247"),
   row("640610", "Intensive Home Care Services", "El Paso", "TX", "R6", "D1", "Sean Smith", "330862"),
   row("44810", "Gate City Medical Equipment", "Venus", "TX", "R6", "D2", "Cody Shook", "330862"),
@@ -106,7 +105,6 @@ export const TRANSFILL_LOCATIONS = [
   row("124910", "Professional Breathing Associates", "Escanaba", "MI", "R7", "D1", "Sean Smith", "342247"),
   row("99810", "Responsive Home Health Care", "Kokomo", "IN", "R7", "D1", "Sean Smith", "377761"),
   row("84110", "Care Medical Supplies", "Arlington Heights", "IL", "R7", "D1", "Sean Smith", "377761"),
-  row("603810", "Community Home Oxygen", "Helena", "MT", "R8", "A3", "Lisa Durgain"),
   row("640710", "Respitech Home Health Care", "Casper", "WY", "R8", "D1", "Sean Smith", "330862"),
   row("640810", "Community Home Oxygen", "Billings", "MT", "R8", "D1", "Sean Smith", "342247"),
   row("681510", "Regency Medical Equipment", "Phoenix", "AZ", "R8", "D1", "Sean Smith", "342247"),
@@ -119,7 +117,7 @@ export const TRANSFILL_LOCATIONS = [
 export function transfillRosterUpdate(listed, live) {
   if (!live) return listed;
   if (live.siteType === "regular") return null; // an admin set it that way
-  const needsDistrict = /^D/.test(listed.areaCode) && !/^D/.test(live.areaCode || "");
+  const needsDistrict = !/^D/.test(live.areaCode || "");
   if (live.siteType && !needsDistrict) return null;
   const { areaCode, areaManager, hco } = listed;
   return { ...live, siteType: live.siteType || "transfill", ...(needsDistrict ? { areaCode, areaManager, hco } : {}) };

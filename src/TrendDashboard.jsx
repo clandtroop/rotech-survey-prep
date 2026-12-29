@@ -5,6 +5,8 @@ import { collection, doc, getDoc, onSnapshot, setDoc } from "firebase/firestore"
 import { db, auth } from "./firebase";
 import { T, BRAND, Icon, cardStyle } from "./theme";
 import { loadTrendData, TREND_KEY, TRENDS_COLLECTION, toIsoDate, monthLabel, siteLabel } from "./trendData";
+import { summarizeComparison, rollupComparisons, isMissed, differencePlace, GAP_LABELS } from "./selfAudit";
+import SelfAuditView from "./SelfAuditView";
 
 // ─── ISSUE TREND DASHBOARD ───────────────────────────────────────────────────
 // Company-wide view of every issue recorded on a finalized visit.
@@ -20,6 +22,7 @@ import { loadTrendData, TREND_KEY, TRENDS_COLLECTION, toIsoDate, monthLabel, sit
 
 const VIEWS = [
   { id: "overview",  label: "Overview",   icon: "layout-grid" },
+  { id: "selfaudit", label: "Location vs Specialist", icon: "git-compare" },
   { id: "recurring", label: "Recurring",  icon: "repeat" },
   { id: "locations", label: "Locations",  icon: "map-pin" },
   { id: "items",     label: "Items",      icon: "list-checks" },
@@ -287,7 +290,7 @@ export default function TrendDashboard({ locations = [], isAdmin = false, savedV
         const cloud = new Map();
         snap.forEach(docSnap => {
           const d = docSnap.data();
-          cloud.set(d.visitId || docSnap.id, { docId: docSnap.id, finalizedAt: d.finalizedAt || "" });
+          cloud.set(d.visitId || docSnap.id, { docId: docSnap.id, finalizedAt: d.finalizedAt || "", selfAudit: d.selfAudit || null });
           if (Array.isArray(d.records)) records.push(...d.records);
         });
         setFirestoreRecords(records);
@@ -478,6 +481,14 @@ export default function TrendDashboard({ locations = [], isAdmin = false, savedV
 
     return { items, sections, managers: managerRows, locations, recurring, months, cleanVisits, sitesAffected, change };
   }, [filtered, visits]);
+
+  // Location vs Specialist. Read from the visit docs rather than `records`, so
+  // it only covers visits finalized since the comparison started being saved.
+  const comparisons = useMemo(() => rollupComparisons(visits.flatMap(v => {
+    const cloud = cloudVisits.get(v.visitId);
+    const summary = summarizeComparison(cloud?.selfAudit);
+    return summary ? [{ ...v, areaCode: cloud.selfAudit.areaCode || "", finalizedAt: cloud.finalizedAt, ...summary }] : [];
+  })), [visits, cloudVisits]);
 
   const sortedLog = useMemo(() => {
     const dir = sortDir === "asc" ? 1 : -1;
@@ -695,6 +706,19 @@ export default function TrendDashboard({ locations = [], isAdmin = false, savedV
         ...stats.managers.map(m => [m.areaManager, m.visits, m.issues, m.sites.length, m.sites.map(([site, c]) => `${site}: ${c}`).join("; ")])],
       [22, 8, 8, 18, 70]);
 
+    if (comparisons.locations.length > 0) {
+      sheet(wb, "Location vs Specialist",
+        [["Site", "Region", "Area", "Area Manager", "Visit Date", "Specialist", "Answers Compared", "Different", "Missed by Location", "Marked No, In Compliance", "Location Score %", "Specialist Score %", "Result"],
+          ...comparisons.locations.map(l => [l.site, l.region, l.areaCode, l.areaManager, l.date || "", l.specialist || "", l.compared, l.different, l.missed, l.resolved,
+            l.locationScore == null ? "" : Math.round(l.locationScore * 100), Math.round(l.specialistScore * 100), GAP_LABELS[l.gap]])],
+        [30, 10, 8, 20, 12, 20, 16, 10, 18, 24, 16, 18, 14]);
+      const word = { yes: "Yes", no: "No", na: "N/A" };
+      sheet(wb, "Different Answers",
+        [["Site", "Visit Date", "Form", "Section", "Policy", "Question", "Location", "Specialist", "Missed by Location", "Specialist Comment"],
+          ...comparisons.locations.flatMap(l => l.differences.map(d => [l.site, l.date || "", d.form, differencePlace(d), d.policy, d.text, word[d.location] || "", word[d.specialist] || "", isMissed(d) ? "Yes" : "No", d.comment]))],
+        [30, 12, 10, 34, 10, 70, 10, 10, 18, 50]);
+    }
+
     sheet(wb, "Issue Log", logRows(), [12, 18, 30, 10, 26, 18, 12, 20, 20, 26, 14, 60, 50]);
 
     download(wb, "Full");
@@ -759,6 +783,7 @@ export default function TrendDashboard({ locations = [], isAdmin = false, savedV
 
   const viewCounts = {
     overview:  null,
+    selfaudit: comparisons.locations.length,
     recurring: stats.recurring.length,
     locations: stats.locations.filter(l => l.issues > 0).length,
     items:     stats.items.length,
@@ -814,7 +839,7 @@ export default function TrendDashboard({ locations = [], isAdmin = false, savedV
                 </div>
                 <button role="menuitem" onClick={exportFullXLSX} style={menuItem}>
                   <Icon name="file-spreadsheet" size={15} style={{ color: T.success }} />
-                  <span>Full workbook <span style={{ color: T.gray500 }}>· 8 sheets</span></span>
+                  <span>Full workbook <span style={{ color: T.gray500 }}>· {comparisons.locations.length > 0 ? 10 : 8} sheets</span></span>
                 </button>
                 <button role="menuitem" onClick={exportLogXLSX} style={menuItem}>
                   <Icon name="file-spreadsheet" size={15} style={{ color: T.success }} />
@@ -905,8 +930,8 @@ export default function TrendDashboard({ locations = [], isAdmin = false, savedV
           )}
         </div>
 
-        {/* KPI row */}
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(168px, 1fr))", gap: 12, marginBottom: 16 }}>
+        {/* KPI row — Location vs Specialist brings its own */}
+        {view !== "selfaudit" && <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(168px, 1fr))", gap: 12, marginBottom: 16 }}>
           <StatTile label="Visits in scope" value={fmt(visits.length)}
             sub={visits.length === allVisits.length ? "all finalized visits" : `of ${fmt(allVisits.length)} total`} />
           <StatTile label="Issues found" value={fmt(filtered.length)}
@@ -925,7 +950,7 @@ export default function TrendDashboard({ locations = [], isAdmin = false, savedV
             sub={`of ${fmt(stats.locations.length)} visited`} onClick={() => setView("locations")} />
           <StatTile label="Clean visits" value={fmt(stats.cleanVisits)} tone={T.success}
             sub="no findings in this slice" />
-        </div>
+        </div>}
 
         {/* View switcher */}
         <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginBottom: 16, borderBottom: `1px solid ${T.gray200}`, paddingBottom: 2 }}>
@@ -1020,6 +1045,12 @@ export default function TrendDashboard({ locations = [], isAdmin = false, savedV
               </Panel>
             </div>
           </>
+        )}
+
+        {/* ── LOCATION VS SPECIALIST ── */}
+        {view === "selfaudit" && (
+          <SelfAuditView rollup={comparisons} visitedSites={new Set(visits.map(v => v.site)).size}
+            ignoredFilters={!!(q.trim() || filterSection)} />
         )}
 
         {/* ── RECURRING ── */}
@@ -1274,6 +1305,7 @@ export default function TrendDashboard({ locations = [], isAdmin = false, savedV
           scope={scopeLines()}
           kpis={kpiRows()}
           stats={stats}
+          comparisons={comparisons}
           rows={sortedLog}
           filteredCount={filtered.length}
         />,
@@ -1334,7 +1366,7 @@ function PrintTable({ head, rows, align = [] }) {
   );
 }
 
-function PrintReport({ mode, scope, kpis, stats, rows, filteredCount }) {
+function PrintReport({ mode, scope, kpis, stats, comparisons, rows, filteredCount }) {
   const pct = c => (filteredCount ? `${((c / filteredCount) * 100).toFixed(1)}%` : "0%");
   return (
     <div id="trend-print-report" style={{ fontFamily: "'Source Sans 3', system-ui, sans-serif", color: "#131922", padding: 0 }}>
@@ -1425,6 +1457,19 @@ function PrintReport({ mode, scope, kpis, stats, rows, filteredCount }) {
         <PrintTable head={["Area manager", "Visits", "Issues", "Sites with findings"]} align={["left", "right", "right", "right"]}
           rows={stats.managers.map(m => [m.areaManager, m.visits, m.issues, m.sites.length])} />
       </div>
+
+      {comparisons.locations.length > 0 && (
+        <div style={P.section}>
+          <h2 style={P.h2}>Location vs specialist ({comparisons.locations.length})</h2>
+          <div style={{ fontSize: 9.5, color: "#5d6773", marginBottom: 5 }}>
+            Each location's own OP 541 / OP 541T answers against its latest visit. Missed = location said Yes or N/A, specialist found No.
+          </div>
+          <PrintTable head={["Site", "Area manager", "Visited", "Compared", "Different", "Missed", "Location score", "Specialist score", "Result"]}
+            align={["left", "left", "left", "right", "right", "right", "right", "right", "left"]}
+            rows={comparisons.locations.map(l => [l.site, l.areaManager, l.date, l.compared, l.different, l.missed,
+              l.locationScore == null ? "" : `${Math.round(l.locationScore * 100)}%`, `${Math.round(l.specialistScore * 100)}%`, GAP_LABELS[l.gap]])} />
+        </div>
+      )}
 
       {mode === "full" && (
         <div style={{ ...P.section, pageBreakBefore: "always" }}>

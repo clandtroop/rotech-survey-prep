@@ -4230,9 +4230,9 @@ function SurveyPrepApp() {
       const blank = items.filter(item => !item.locAns).length;
       alert([
         `Uploaded — read ${items.length} question${items.length === 1 ? "" : "s"}${info.submitted ? `, submitted ${info.submitted}` : ""}.`,
-        blank > 0 && `The location left ${blank} unanswered.`,
+        blank > 0 && `${blank} ha${blank === 1 ? "s" : "ve"} no answer from the location.`,
         info.rejected && "This submission was rejected in the Location Readiness app. Check whether the location has sent a newer one.",
-        unread.length > 0 && `${unread.length} answer${unread.length === 1 ? "" : "s"} couldn't be found or read, so check ${unread.length === 1 ? "this one" : "these"} in the PDF:\n${unread.slice(0, 8).map(t => `• ${t}`).join("\n")}${unread.length > 8 ? `\n…and ${unread.length - 8} more` : ""}`,
+        unread.length > 0 && `Check ${unread.length === 1 ? "this" : `these ${unread.length}`} in the PDF, because the answer isn't clear:\n${unread.slice(0, 8).map(t => `• ${t}`).join("\n")}${unread.length > 8 ? `\n…and ${unread.length - 8} more` : ""}`,
         info.notes && `Notes from the location:\n${info.notes.slice(0, 600)}${info.notes.length > 600 ? "…" : ""}`,
       ].filter(Boolean).join("\n\n"));
     } catch (err) {

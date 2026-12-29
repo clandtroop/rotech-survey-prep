@@ -1,22 +1,28 @@
-// Reads an OP 541 PDF saved by the Location Readiness Power App into the same
+// Reads the OP 541 PDF the Location Readiness Power App saves into the same
 // sections the OP 541 Excel upload produces.
 //
-// The app builds the PDF from one HTML report: a title, a location line, then
-// per unit (Facility Review, Offsite Warehouse, each Vehicle) a heading and a
-// table of [policy #, question, answer] rows under section bands. PDF text has
-// no table in it, only positioned words, so the three columns are found from
-// where text starts, wrapped question lines are put back together, and each
-// answer goes to the question it sits beside. An answer may line up with the
-// first line of a wrapped question or with its middle, depending on what made
-// the PDF. If the report layout changes in the Power App (the "REPORT HTML"
-// block), this has to change with it.
+// The report has no Yes/No column. Each section ("OP 541 — Facility / Overall
+// Facility") lists the questions the location marked No under "Items requiring
+// corrective action", then the Yes ones under "Compliant items" in two columns,
+// and prints its own totals (✓ 14 ✗ 12). Questions keep their form number, so
+// one listed in neither place shows up as a gap in the numbering. Every section
+// is checked against its printed totals, and whatever can't be settled is
+// reported rather than guessed. If the report layout changes in the Power App,
+// this has to change with it.
 import {
   FACILITY_REVIEW_SECTIONS, WAREHOUSE_REVIEW_SECTIONS, VEHICLE_SECTIONS,
 } from "./readinessForms";
 
-const ANSWERS = { yes: "Y", no: "N", "n/a": "N/A", "not answered": "" };
-// Brackets are optional: some fonts lose punctuation in the PDF text.
-const UNIT = /^(Facility Review|Offsite Warehouse|Vehicle \d+)(?:\s*\(?\s*Unit ([^)]+?)\s*\)?)?$/i;
+const SECTION = /^OP 541\b[^A-Za-z]*(.+?)\s*\/\s*([^/✓✗]+?)\s*(?:[✓✗].*)?$/;
+const ITEM = /^[^A-Za-z0-9"']*(\d{1,2})\.\s+(.*)$/;
+// The first two are what the report prints today; the others are here so a
+// block added for them later is read as what it says.
+const BLOCKS = [
+  [/^items requiring corrective action/i, "N"],
+  [/^compliant items/i, "Y"],
+  [/^(items marked )?(n\/a|not applicable)( items)?\b/i, "N/A"],
+  [/^(items )?(not answered|unanswered)( items)?\b/i, ""],
+];
 
 const squash = s => String(s || "").toLowerCase().replace(/[^a-z0-9]/g, "");
 const slug = s => String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
@@ -24,10 +30,10 @@ const slug = s => String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").repl
 /** Thrown with a message meant for the specialist. */
 export class LrPdfError extends Error {}
 
-function knownSections(unitLabel) {
-  if (/^vehicle/i.test(unitLabel)) return Object.values(VEHICLE_SECTIONS);
-  if (/^offsite/i.test(unitLabel)) return Object.values(WAREHOUSE_REVIEW_SECTIONS);
-  return Object.values(FACILITY_REVIEW_SECTIONS);
+function knownSections(unit) {
+  if (/warehouse/i.test(unit)) return Object.values(WAREHOUSE_REVIEW_SECTIONS);
+  if (/^facility/i.test(unit)) return Object.values(FACILITY_REVIEW_SECTIONS);
+  return Object.values(VEHICLE_SECTIONS);
 }
 
 // Words that share a baseline, left to right.
@@ -66,146 +72,130 @@ function cells(line) {
   return out.map(parts => ({ x: parts[0].x, text: joinParts(parts) }));
 }
 
-function mostCommonX(xs) {
-  const counts = new Map();
-  xs.forEach(x => { const k = Math.round(x / 2); counts.set(k, (counts.get(k) || 0) + 1); });
-  const best = [...counts].sort((a, b) => b[1] - a[1])[0];
-  return best ? best[0] * 2 : null;
+// One Yes / No / N/A block's lines -> [{ n, text }]. Items can sit in two
+// columns, so each column is read down on its own.
+function blockItems(lines) {
+  const starts = lines.flatMap(l => cells(l)).filter(c => ITEM.test(c.text)).map(c => c.x);
+  const second = Math.min(...starts.filter(x => x > Math.min(...starts) + 100));
+  const out = [];
+  [p => p.x < second - p.size * 1.5, p => p.x >= second - p.size * 1.5].forEach(inColumn => {
+    let item = null;
+    lines.forEach(line => {
+      const text = joinParts(line.parts.filter(inColumn));
+      if (!text) return;
+      const start = text.match(ITEM);
+      if (start && (!item || Number(start[1]) > item.n)) out.push(item = { n: Number(start[1]), text: start[2] });
+      else if (item) item.text += ` ${text}`;
+    });
+  });
+  return out;
 }
 
-// One unit's lines -> { sections, unread }. Tables size their columns
-// separately, so the columns are worked out per unit.
-function parseUnit(unit) {
-  const known = knownSections(unit.label);
-  const titles = new Map(known.map(s => [squash(s.title), s.title]));
-  const questions = known.flatMap(s => s.items).map(q => ({ ...q, squashed: squash(q.label) }));
-  const lineCells = unit.lines.map(cells);
-  const allCells = lineCells.flat();
-  const answerX = mostCommonX(allCells.filter(c => c.text.toLowerCase() in ANSWERS).map(c => c.x));
-  if (answerX == null) return { sections: [], unread: questions.map(q => q.label) };
-  // From the policy #s and headings, so a page header or footer set further
-  // out doesn't count as the table's edge.
-  const left = mostCommonX(allCells.filter(c => titles.has(squash(c.text)) || /^\d+(\.\d+)+[a-z]?$/.test(c.text)).map(c => c.x))
-    ?? Math.min(...allCells.map(c => c.x));
-  const size = unit.lines[0].parts[0].size;
-  const labelX = mostCommonX(allCells.filter(c => c.x > left + size && c.x < answerX - 4).map(c => c.x)) ?? left;
-
-  // Sort every line's words into the three columns.
-  const bands = [];  // section headings: { at, label }
-  const labels = []; // question text: { at, page, y, text }
-  const side = [];   // policy #s and answers: { page, y, kind, text }
-  unit.lines.forEach((line, at) => {
-    if (line.parts[0].x < left - size) return; // page header or footer
-    const text = joinParts(line.parts);
-    if (line.parts[0].x < left + size) {
-      const title = titles.get(squash(text));
-      // Or a heading this app doesn't know yet (a section added to the form).
-      const looksLikeHeading = lineCells[at].length === 1 && /^[A-Z]/.test(text) && !/^Page \d/.test(text);
-      if (title || looksLikeHeading) { bands.push({ at, label: title || text }); return; }
+// { title, blocks, counts } -> { items, unread } in form order. Every question
+// this app knows is included even when its answer isn't settled, so the
+// specialist can still answer it on site.
+function readSection(section, known) {
+  const questions = (known?.items || []).map((q, i) => ({ ...q, n: i + 1, squashed: squash(q.label) }));
+  const byNumber = new Map();
+  const unread = [];
+  section.blocks.forEach(block => blockItems(block.lines).forEach(raw => {
+    const [, before, policy = "", after = ""] = raw.text.match(/^(.*?)\s*(?:Policy Reference:\s*(\d[\d.]*)\s*(.*))?$/);
+    const read = squash(before);
+    // The number and wording should agree. If only the wording is known, the
+    // form was renumbered; if neither, the question is new or reworded.
+    const q = questions.find(q => q.n === raw.n && read.startsWith(q.squashed)) || questions.find(q => q.squashed === read);
+    // Anything after a known question's own words is a note.
+    let note = after;
+    if (q && !policy && read.length > q.squashed.length) {
+      let seen = 0, end = 0;
+      while (seen < q.squashed.length) { if (/[a-z0-9]/i.test(before[end])) seen++; end++; }
+      note = before.slice(end).replace(/^[^A-Za-z0-9]+/, "");
     }
-    const column = (from, to) => joinParts(line.parts.filter(p => p.x >= from - 4 && p.x < to - 4));
-    const { page, y } = line;
-    const code = column(-Infinity, labelX), label = column(labelX, answerX), answer = column(answerX, Infinity);
-    if (code) side.push({ page, y, kind: "code", text: code });
-    if (label) labels.push({ at, page, y, text: label });
-    // "Not answered" can wrap, even onto the next page: "Not" alone settles it.
-    if (answer && !/^answered$/i.test(answer)) side.push({ page, y, kind: "answer", text: /^not$/i.test(answer) ? "Not answered" : answer });
-  });
+    if (byNumber.has(raw.n)) { unread.push(`${before} (listed twice)`); return; }
+    byNumber.set(raw.n, {
+      id: q?.id || slug(before), policy: policy.replace(/\.$/, ""), text: q ? q.label : before,
+      locAns: block.answer, locComment: note.replace(/^(note|comment)s?:\s*/i, "").trim(),
+    });
+  }));
 
-  // Put wrapped questions back together. This app's own question list settles
-  // where one ends; for a question it doesn't know, wrapped lines sit closer
-  // together than rows do.
-  const gap = i => (labels[i].page === labels[i - 1].page ? labels[i - 1].y - labels[i].y : Infinity);
-  const tightest = Math.min(...labels.slice(1).map((_, i) => gap(i + 1)));
-  const rows = [];
-  labels.forEach((line, i) => {
-    const row = rows[rows.length - 1];
-    const headingBetween = row && bands.some(b => b.at > labels[i - 1].at && b.at < line.at);
-    if (row && !headingBetween) {
-      const joined = squash(row.text + line.text);
-      const continues = questions.some(q => q.squashed.startsWith(joined));
-      const complete = questions.some(q => q.squashed === squash(row.text));
-      if (continues || (!complete && gap(i) < tightest * 1.1)) {
-        row.text += ` ${line.text}`;
-        row.lines.push(line);
-        return;
-      }
-    }
-    rows.push({ at: line.at, text: line.text, lines: [line], code: "", answer: "" });
-  });
+  const tally = a => [...byNumber.values()].filter(i => i.locAns === a).length;
+  const { yes, no, na, blank } = section.counts;
+  if ((yes != null && yes !== tally("Y")) || (no != null && no !== tally("N"))) {
+    unread.push(`the PDF's totals (${yes ?? "?"} Yes, ${no ?? "?"} No) don't match what was read (${tally("Y")} Yes, ${tally("N")} No)`);
+  }
 
-  // Each policy # and answer belongs to the row it sits beside.
-  const distance = (row, s) => {
-    const ys = row.lines.filter(l => l.page === s.page).map(l => l.y);
-    if (ys.length === 0) return Infinity;
-    if (s.y <= Math.max(...ys) && s.y >= Math.min(...ys)) return 0;
-    return Math.min(...ys.map(y => Math.abs(y - s.y)));
-  };
-  side.forEach(s => {
-    let best = null, bestDistance = size * 2;
-    rows.forEach(row => { const d = distance(row, s); if (d < bestDistance) { best = row; bestDistance = d; } });
-    if (best) best[s.kind] += (s.kind === "answer" && best.answer ? " " : "") + s.text;
+  // Questions listed under neither Yes nor No. The section's own N/A or
+  // unanswered count settles them when it accounts for all of them.
+  const listed = new Set([...byNumber.values()].map(i => i.id));
+  const gaps = questions.filter(q => !byNumber.has(q.n) && !listed.has(q.id));
+  const naLeft = (na || 0) - tally("N/A"), blankLeft = (blank || 0) - tally("");
+  const settled = gaps.length === naLeft && blankLeft <= 0 ? "N/A" : gaps.length === blankLeft && naLeft <= 0 ? "" : null;
+  gaps.forEach(q => {
+    if (settled == null) unread.push(q.label);
+    byNumber.set(q.n, { id: q.id, policy: /^\d/.test(q.id) ? q.id.replace(/[a-z]$/, "") : "", text: q.label, locAns: settled || "", locComment: "" });
   });
-
-  const sections = [], unread = [], seen = new Set();
-  rows.forEach(row => {
-    // Prefer this app's wording for a question it knows, so a lost bracket or
-    // space doesn't make it look like a different question.
-    const text = squash(row.text);
-    const match = questions.find(q => q.squashed === text && q.id === row.code)
-      || questions.find(q => q.squashed === text)
-      || questions.find(q => q.id === row.code && text.startsWith(q.squashed));
-    const label = match ? match.label : row.text;
-    // By policy # too: a question reworded in the Power App is still there.
-    seen.add(match ? match.id : row.code);
-    const answer = row.answer.toLowerCase();
-    // Without a readable answer it's reported, never guessed.
-    if (!(answer in ANSWERS)) { if (match || row.code) unread.push(label); return; }
-    const heading = bands.filter(b => b.at < row.at).pop();
-    const current = sections[sections.length - 1];
-    const section = current && current.heading === heading ? current : { heading, label: heading ? heading.label : "", items: [] };
-    if (section !== current) sections.push(section);
-    section.items.push({ code: match ? match.id : row.code, text: label, locAns: ANSWERS[answer] });
-  });
-  questions.forEach(q => { if (!seen.has(q.id)) unread.push(q.label); });
-  return { sections, unread };
+  return { items: [...byNumber].sort((a, b) => a[0] - b[0]).map(([, item]) => item), unread };
 }
 
 /**
  * pages: one array per page of { str, x, y, width, size }.
- * Returns { sections, vehicleInfo, info, unread }, where unread lists the
- * questions that were missing or whose answer couldn't be read.
+ * Returns { sections, vehicleInfo, info, unread }, where unread lists what
+ * the specialist should check in the PDF.
  */
 export function parseLrReport(pages) {
-  const lines = pages.flatMap((items, page) => pageLines(items).map(l => ({ ...l, page })));
+  const lines = pages.flatMap(pageLines);
   if (lines.length === 0) {
     throw new LrPdfError("This PDF has no readable text, so it's probably a scan or a photo. Use the PDF the Location Readiness app saved.");
   }
   const texts = lines.map(l => joinParts(l.parts));
-  const other = texts.slice(0, 5).map(t => t.match(/^(OP 512|JC 427)\b/)).find(Boolean);
+  const other = texts.slice(0, 3).join(" ").match(/\b(OP 512|JC 427|OP 541T)\b/);
   if (other) throw new LrPdfError(`This is the location's ${other[1]}, not an OP 541. Only the OP 541 is compared on this tab.`);
-
-  const firstUnit = texts.findIndex(t => UNIT.test(t));
-  const head = texts.slice(0, Math.max(firstUnit, 0)).join(" ");
-  if (firstUnit < 0 || !/OP 541\b/.test(head)) {
+  const first = texts.findIndex(t => SECTION.test(t));
+  if (first < 0) {
     throw new LrPdfError("This doesn't look like an OP 541 from the Location Readiness app. No OP 541 questions were found in it.");
   }
+
+  // The header is a grid: each value sits under its label.
+  const headCells = lines.slice(0, first).map(cells);
+  const under = label => {
+    for (let i = 0; i < headCells.length - 1; i++) {
+      const cell = headCells[i].find(c => c.text === label);
+      if (cell) return headCells[i + 1].find(c => Math.abs(c.x - cell.x) < 5)?.text || "";
+    }
+    return "";
+  };
   const info = {
-    lawson: head.match(/Lawson #\s*(\d+)/)?.[1] || "",
-    submitted: head.match(/Submitted (\d{1,2}\/\d{1,2}\/\d{4})/)?.[1] || "",
-    rejected: /Status:\s*Rejected/.test(head),
+    lawson: texts.slice(0, first).join(" ").match(/Lawson #\s*(\d+)/)?.[1] || "",
+    submitted: under("Submitted").match(/^\d{1,2}\/\d{1,2}\/\d{4}/)?.[0] || "",
+    rejected: /^rejected/i.test(under("Status")),
     notes: "",
   };
 
-  const units = [];
-  for (let i = firstUnit; i < lines.length; i++) {
-    const match = texts[i].match(UNIT);
-    if (match) { units.push({ label: match[1], number: (match[2] || "").trim(), driver: "", lines: [] }); continue; }
-    if (texts[i] === "Notes") { info.notes = texts.slice(i + 1).join("\n"); break; }
-    const unit = units[units.length - 1];
-    const driver = unit.lines.length === 0 && texts[i].match(/^Driver:\s*(.*?)\s*·?\s*Unit #:\s*(.*)$/i);
-    if (driver) { unit.driver = driver[1]; unit.number = unit.number || driver[2].trim(); continue; }
-    unit.lines.push(lines[i]);
+  const units = []; // { name, driver, sections }
+  let section = null;
+  for (let i = first; i < lines.length; i++) {
+    const text = texts[i];
+    const start = text.match(SECTION);
+    if (start) {
+      const [, name, title] = start;
+      let unit = units.filter(u => u.name === name).pop();
+      // The same unit # twice is two vehicles: its sections start over.
+      if (unit && unit.sections.some(s => s.title === title)) unit = null;
+      if (!unit) units.push(unit = { name, driver: "", sections: [] });
+      unit.sections.push(section = { unit, title, counts: {}, blocks: [] });
+    }
+    const answer = BLOCKS.find(([heading]) => heading.test(text));
+    if (answer && !ITEM.test(text)) { section.blocks.push({ answer: answer[1], lines: [] }); continue; }
+    if (section.blocks.length > 0) {
+      if (/^((form|additional|location) )?(notes|comments)$/i.test(text)) { info.notes = texts.slice(i + 1).join("\n"); break; }
+      section.blocks[section.blocks.length - 1].lines.push(lines[i]);
+      continue;
+    }
+    const count = mark => { const m = text.match(mark); return m ? Number(m[1]) : undefined; };
+    const found = { yes: count(/✓\s*(\d+)/), no: count(/✗\s*(\d+)/), na: count(/N\/A:?\s*(\d+)/), blank: count(/\?\s*(\d+)/) };
+    Object.entries(found).forEach(([k, v]) => { if (v != null) section.counts[k] = v; });
+    const driver = text.match(/^Driver:\s*([^✓✗]*)/i);
+    if (driver) section.unit.driver = driver[1].trim();
   }
 
   const vehicleInfo = {};
@@ -217,28 +207,35 @@ export function parseLrReport(pages) {
     used.add(out);
     return out;
   };
-  const sections = units.filter(u => u.lines.length > 0).flatMap(unit => {
-    // "Unit # 4471" is what the Excel upload calls a vehicle, and what the
-    // rest of the app looks for.
-    const sheetLabel = unique(unit.number ? `Unit # ${unit.number}` : unit.label, usedLabels, (l, n) => `${l} (${n})`);
-    if (/^vehicle/i.test(unit.label)) vehicleInfo[sheetLabel] = { pstName: unit.driver, vehicleNum: unit.number };
-
-    const parsed = parseUnit(unit);
-    parsed.unread.forEach(text => unread.push(`${sheetLabel}: ${text}`));
-    return parsed.sections.map(s => ({
-      sheetLabel, label: s.label.toUpperCase(),
-      items: s.items.map(i => ({
-        // Named after the question, not its position, so a newer PDF with a
-        // vehicle or question added can't shift answers onto the wrong row.
-        key: unique(`lr-${slug(sheetLabel)}-${slug(i.code || i.text)}`, usedKeys, (k, n) => `${k}-${n}`),
-        // The letter on "2.4.13a" is the Power App's own; the policy is 2.4.13.
-        policy: /^\d/.test(i.code) ? i.code.replace(/[a-z]$/, "") : "",
-        text: i.text, locAns: i.locAns, locComment: "",
-      })),
-    }));
+  let answered = 0;
+  const sections = units.flatMap(unit => {
+    // "Unit # 4471" is also what the Excel upload calls a vehicle, and what
+    // the rest of the app looks for.
+    const known = knownSections(unit.name);
+    const sheetLabel = unique(/^facility$/i.test(unit.name) ? "Facility Review" : unit.name, usedLabels, (l, n) => `${l} (${n})`);
+    if (/^(unit|vehicle)/i.test(unit.name)) {
+      vehicleInfo[sheetLabel] = { pstName: unit.driver, vehicleNum: unit.name.match(/unit\s*#?\s*([^)]+)/i)?.[1].trim() || "" };
+    }
+    const absent = known.filter(k => !unit.sections.some(s => squash(s.title) === squash(k.title)));
+    absent.forEach(k => unread.push(`${sheetLabel}: the ${k.title} section isn't in the PDF`));
+    const order = s => { const at = known.findIndex(k => squash(k.title) === squash(s.title)); return at < 0 ? known.length : at; };
+    return [...unit.sections, ...absent.map(k => ({ title: k.title, counts: {}, blocks: [], absent: true }))]
+      .sort((a, b) => order(a) - order(b))
+      .map(s => {
+        const read = readSection(s, known[order(s)]);
+        if (!s.absent) read.unread.forEach(text => unread.push(`${sheetLabel} / ${s.title}: ${text}`));
+        answered += read.items.filter(i => i.locAns).length;
+        return {
+          sheetLabel, label: s.title.toUpperCase(),
+          items: read.items.map(({ id, ...item }) => ({
+            // Named after the question, not its position, so a newer PDF with a
+            // vehicle or question added can't shift answers onto the wrong row.
+            key: unique(`lr-${slug(sheetLabel)}-${slug(id)}`, usedKeys, (k, n) => `${k}-${n}`), ...item,
+          })),
+        };
+      });
   });
-  const count = sections.reduce((n, s) => n + s.items.length, 0);
-  if (unread.length >= count) throw new LrPdfError("Most of the answers in this PDF couldn't be read.");
+  if (answered === 0) throw new LrPdfError("The answers in this PDF couldn't be read.");
   return { sections, vehicleInfo, info, unread };
 }
 

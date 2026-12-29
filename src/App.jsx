@@ -15,6 +15,7 @@ import { op541DateItem } from "./op541Dates";
 import { SITE_TYPES, siteTypeOf, showsSection, TRANSFILL_SECTIONS, TRANSFILL_LOCATIONS, transfillRosterUpdate } from "./transfill";
 import { TRANSFILL_PERSONNEL_TEMPLATE_PATH, TRANSFILL_PERSONNEL_META, TRANSFILL_PERSONNEL_ITEMS, TRANSFILL_PERSONNEL_CAPACITY,
   transfillPersonnelOf, nextTransfillSlot, employeeNamesOn, addEmployeeNames, isPersonnelSheet } from "./transfillPersonnel";
+import { parseLrReport, readPdfPages, LrPdfError } from "./lrPdf";
 import { parseOp541t, repairOp541tSections, op541tSheets, isVehicleSheetName } from "./op541t";
 import TrendDashboard from "./TrendDashboard";
 import ReadinessDashboard from "./ReadinessDashboard";
@@ -4035,7 +4036,7 @@ function SurveyPrepApp() {
   }
 
   // Dates on an OP 541 / 541T question share the binders' itemDates map; the
-  // question's own key ("op-12", "op541t-12") keeps them apart.
+  // question's own key ("op-12", "lr-…", "op541t-12") keeps them apart.
   const op541DateInfo = item => itemDateInfo(op541DateItem(item), item.key, itemDates, meta.date);
   // Stores a date and, when it shows the document is outdated, answers N.
   // setAnswer(key, value) writes to whichever answers the item belongs to.
@@ -4179,7 +4180,70 @@ function SurveyPrepApp() {
     return data;
   }
 
+  // Puts a newly read OP 541 on the tab. Answers already entered are kept for
+  // every question the new file still has (same key). Returns false if some
+  // would be dropped — switching between Excel and PDF, or a vehicle that's no
+  // longer listed — and the specialist chose to stop.
+  function applyOp541(sections, fileName) {
+    const keys = new Set(sections.flatMap(sec => sec.items.map(item => item.key)));
+    const dropped = op541Sections.flatMap(sec => sec.items)
+      .filter(item => !keys.has(item.key) && (op541States[item.key] || op541Comments[item.key])).length;
+    if (dropped > 0 && !window.confirm(`You've already answered ${dropped} question${dropped === 1 ? "" : "s"} that can't be matched to "${fileName}". Those answers and comments will be removed from this tab.\n\nUpload it anyway?`)) return false;
+    setOp541Sections(sections);
+    setOp541States(prev => Object.fromEntries([...keys].map(k => [k, prev[k] ?? null])));
+    setOp541Comments(prev => Object.fromEntries([...keys].map(k => [k, prev[k] ?? ""])));
+    setOp541FileName(fileName);
+    return true;
+  }
+
+  // The OP 541 a location submits in the Location Readiness app is a PDF.
+  async function handleOp541PdfUpload(file) {
+    const kept = "Nothing on this tab was changed.";
+    try {
+      const pdfjs = await importChunk(async () => {
+        // With its worker module already loaded, pdfjs runs on the page itself,
+        // so there's no separate worker file to go missing offline.
+        const [lib, worker] = await Promise.all([
+          import("pdfjs-dist/legacy/build/pdf.min.mjs"), import("pdfjs-dist/legacy/build/pdf.worker.min.mjs"),
+        ]);
+        globalThis.pdfjsWorker = worker;
+        return lib;
+      });
+      const { sections, vehicleInfo, info, unread } = parseLrReport(await readPdfPages(pdfjs, new Uint8Array(await file.arrayBuffer())));
+
+      const visitLawson = String(meta.lawson || "").replace(/\D/g, "");
+      if (visitLawson && info.lawson && visitLawson !== info.lawson
+        && !window.confirm(`This PDF is for Lawson # ${info.lawson}, but this visit is for Lawson # ${visitLawson}.\n\nUpload it anyway?`)) return;
+      if (!applyOp541(sections, file.name)) return;
+      setOp541BufferBytes(null);
+      // The PDF already names each vehicle's driver and unit; anything the
+      // specialist typed stays.
+      setOp541VehicleInfo(prev => {
+        const next = { ...prev };
+        Object.entries(vehicleInfo).forEach(([label, v]) => {
+          next[label] = { pstName: prev[label]?.pstName || v.pstName, vehicleNum: prev[label]?.vehicleNum || v.vehicleNum };
+        });
+        return next;
+      });
+
+      const items = sections.flatMap(sec => sec.items);
+      const blank = items.filter(item => !item.locAns).length;
+      alert([
+        `Uploaded — read ${items.length} question${items.length === 1 ? "" : "s"}${info.submitted ? `, submitted ${info.submitted}` : ""}.`,
+        blank > 0 && `${blank} ha${blank === 1 ? "s" : "ve"} no answer from the location.`,
+        info.rejected && "This submission was rejected in the Location Readiness app. Check whether the location has sent a newer one.",
+        unread.length > 0 && `Check ${unread.length === 1 ? "this" : `these ${unread.length}`} in the PDF, because the answer isn't clear:\n${unread.slice(0, 8).map(t => `• ${t}`).join("\n")}${unread.length > 8 ? `\n…and ${unread.length - 8} more` : ""}`,
+        info.notes && `Notes from the location:\n${info.notes.slice(0, 600)}${info.notes.length > 600 ? "…" : ""}`,
+      ].filter(Boolean).join("\n\n"));
+    } catch (err) {
+      if (err instanceof LrPdfError) { alert(`Couldn't use "${file.name}".\n\n${err.message}\n\n${kept}`); return; }
+      console.error("OP 541 PDF upload failed.", err);
+      alert(exportFailureMessage(err, `Could not read "${file.name}". Make sure it is a PDF from the Location Readiness app. ${kept}`));
+    }
+  }
+
   async function handleOp541Upload(file) {
+    if (/\.pdf$/i.test(file.name) || file.type === "application/pdf") return handleOp541PdfUpload(file);
     try {
       const buf = await file.arrayBuffer();
       const wb = XLSX.read(buf, { type: "array" });
@@ -4263,36 +4327,59 @@ function SurveyPrepApp() {
       const rejection = wrongOp541FileMessage(wb, file.name, "OP 541", itemCount);
       if (rejection) { alert(rejection); return; }
 
-      setOp541BufferBytes(new Uint8Array(buf)); // store for write-back export
-      setOp541Sections(allSections);
       // Re-uploading the same file (e.g. after loading a visit synced from
       // another device, where the original file bytes aren't available) must
       // not wipe answers already entered — item.key is assigned deterministically
       // by parse order, so it lines up across uploads of the same file and any
       // existing answer/comment for that key is kept; only genuinely new items
       // (key not seen before) start blank.
-      setOp541States(prev => {
-        const ns = {};
-        allSections.forEach(sec => sec.items.forEach(item => { ns[item.key] = prev[item.key] ?? null; }));
-        return ns;
-      });
-      setOp541Comments(prev => {
-        const nc = {};
-        allSections.forEach(sec => sec.items.forEach(item => { nc[item.key] = prev[item.key] ?? ""; }));
-        return nc;
-      });
-      setOp541FileName(file.name);
+      if (!applyOp541(allSections, file.name)) return;
+      setOp541BufferBytes(new Uint8Array(buf)); // store for write-back export
 
       if (skippedSheets.length > 0) {
         const parsedCount = wb.SheetNames.length - skippedSheets.length - wb.SheetNames.filter(n => NOT_QUESTIONS.includes(n)).length;
         alert(`Uploaded — parsed ${parsedCount} sheet(s) successfully.\n\nCouldn't find a "LOCATION" column header on ${skippedSheets.length} sheet(s), so they were skipped: ${skippedSheets.join(", ")}.\n\nIf that sheet should have data, check its header row matches the expected format.`);
       }
     } catch {
-      alert("Could not read the file. Make sure it is a valid .xlsx file.");
+      alert("Could not read the file. Make sure it is a valid .xlsx file, or the PDF from the Location Readiness app.");
     }
   }
 
+  // A PDF has no workbook to write back into, so its export is a new one: a
+  // sheet per facility, warehouse or vehicle, with both answers side by side.
+  const op541FromPdf = /\.pdf$/i.test(op541FileName);
+  function exportOp541FromPdf() {
+    const notes = op541ExportNotes(op541Sections, op541States, op541Comments, { meta, itemDates });
+    const onSite = { yes: "Y", no: "N", na: "N/A" };
+    const wb = XLSX.utils.book_new();
+    const used = new Set();
+    [...new Set(op541Sections.map(sec => sec.sheetLabel))].forEach(label => {
+      const info = op541VehicleInfo[label] || {};
+      const rows = [
+        ["OP 541 Location Readiness Tool", label],
+        ["Location", [meta.location, meta.city, meta.lawson && `Lawson # ${meta.lawson}`].filter(Boolean).join(" · ")],
+        ["Visit", [meta.date, meta.specialist].filter(Boolean).join(" · ")],
+        ...(info.pstName || info.vehicleNum ? [["Vehicle", [info.pstName && `PST: ${info.pstName}`, info.vehicleNum && `Unit # ${info.vehicleNum}`].filter(Boolean).join(" · ")]] : []),
+        [], ["Policy #", "Question", "Location", "On-Site Visit", "Comments"],
+      ];
+      op541Sections.filter(sec => sec.sheetLabel === label).forEach(sec => {
+        if (sec.label) rows.push(["", sec.label]);
+        sec.items.forEach(item => rows.push([item.policy, item.text, item.locAns, onSite[op541States[item.key]] || "", notes[item.key] || ""]));
+      });
+      const ws = XLSX.utils.aoa_to_sheet(rows);
+      ws["!cols"] = [{ wch: 14 }, { wch: 90 }, { wch: 10 }, { wch: 13 }, { wch: 50 }];
+      // Excel's own limits on a sheet name.
+      const clean = label.replace(/[\\/?*[\]:]/g, "-").slice(0, 31);
+      let name = clean;
+      for (let n = 2; used.has(name.toLowerCase()); n++) name = `${clean.slice(0, 26)} (${n})`;
+      used.add(name.toLowerCase());
+      XLSX.utils.book_append_sheet(wb, ws, name);
+    });
+    XLSX.writeFile(wb, `${op541FileName.replace(/\.pdf$/i, "")}_OnSite_${meta.date ? meta.date.replace(/\//g, "-") : "completed"}.xlsx`);
+  }
+
   async function exportUpdatedOp541() {
+    if (op541FromPdf && op541Sections.length > 0) { exportOp541FromPdf(); return; }
     if (!op541BufferBytes) {
       alert("The original OP 541 file isn't in this browser session (this happens after loading a visit that was saved on another device — the file itself isn't synced, only your answers).\n\nUse \"Change file\" above to re-upload the same OP 541 file, then export again. Your existing answers and comments will be kept.");
       return;
@@ -6136,13 +6223,13 @@ function SurveyPrepApp() {
               {!op541FileName || op541Sections.length === 0 ? (
                 <div style={{ padding: "64px 24px", textAlign: "center", color: T.gray600 }}>
                   <div style={{ fontSize: 38, marginBottom: 12 }}>📂</div>
-                  <div style={{ fontSize: 16, fontWeight: 600, color: T.ink, marginBottom: 8 }}>Upload the OP 541 Spreadsheet</div>
+                  <div style={{ fontSize: 16, fontWeight: 600, color: T.ink, marginBottom: 8 }}>Upload the OP 541</div>
                   <div style={{ fontSize: 14, color: T.gray600, marginBottom: 28, maxWidth: 480, margin: "0 auto 28px" }}>
-                    Upload the .xlsx file filled out by the location. Their self-audit answers will appear alongside your on-site Y/N/NA assessment, with mismatches flagged automatically.
+                    Upload the location's OP 541: the .xlsx file they filled out, or the PDF from the Location Readiness app. Their self-audit answers will appear alongside your on-site Y/N/NA assessment, with mismatches flagged automatically.
                   </div>
                   <label style={{ display: "inline-block", padding: "11px 28px", background: BRAND, color: "#fff", borderRadius: 6, cursor: "pointer", fontSize: 15, fontWeight: 600 }}>
-                    Choose .xlsx File
-                    <input type="file" accept=".xlsx,.xls" style={{ display: "none" }} onChange={e => { const f = e.target.files[0]; e.target.value = ""; if (f) handleOp541Upload(f); }} />
+                    Choose File
+                    <input type="file" accept=".xlsx,.xls,.pdf" style={{ display: "none" }} onChange={e => { const f = e.target.files[0]; e.target.value = ""; if (f) handleOp541Upload(f); }} />
                   </label>
                 </div>
               ) : (
@@ -6159,13 +6246,13 @@ function SurveyPrepApp() {
                     <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
                       <button
                         onClick={exportUpdatedOp541}
-                        title={op541BufferBytes ? undefined : "The original file isn't in this browser session (e.g. after loading a saved visit on a new device) — click to see how to bring it back"}
-                        style={{ fontSize: 13, padding: "5px 12px", background: op541BufferBytes ? T.success : T.gray500, color: "#fff", border: "none", borderRadius: 5, cursor: "pointer", fontWeight: 600 }}>
+                        title={op541BufferBytes || op541FromPdf ? undefined : "The original file isn't in this browser session (e.g. after loading a saved visit on a new device) — click to see how to bring it back"}
+                        style={{ fontSize: 13, padding: "5px 12px", background: op541BufferBytes || op541FromPdf ? T.success : T.gray500, color: "#fff", border: "none", borderRadius: 5, cursor: "pointer", fontWeight: 600 }}>
                         ⬇ Export Updated OP 541
                       </button>
                       <label style={{ fontSize: 13, color: BRAND, cursor: "pointer", textDecoration: "underline" }}>
                         Change file
-                        <input type="file" accept=".xlsx,.xls" style={{ display: "none" }} onChange={e => { const f = e.target.files[0]; e.target.value = ""; if (f) handleOp541Upload(f); }} />
+                        <input type="file" accept=".xlsx,.xls,.pdf" style={{ display: "none" }} onChange={e => { const f = e.target.files[0]; e.target.value = ""; if (f) handleOp541Upload(f); }} />
                       </label>
                     </div>
                   </div>

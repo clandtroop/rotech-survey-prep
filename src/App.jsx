@@ -9,6 +9,7 @@ import { describeSaveError, measureBytes, largestFields, formatBytes, findFirest
 import { importChunk, exportFailureMessage, registerServiceWorkerUpdater } from "./chunkRecovery";
 import { T, cardStyle, Icon, metaLabel, metaField, btnPrimary, btnOutline, BRAND } from "./theme";
 import { TREND_KEY, TRENDS_COLLECTION, loadTrendData, locationLabel, locationFileName } from "./trendData";
+import { isMismatch, mismatchNote, summarizeSelfAudit } from "./selfAudit";
 import { itemDateKey, itemDateInfo, autoAnswer, autoKey, isAutoMarked, FREQ, OUTDATED_NOTE } from "./checklistDates";
 import { op541DateItem } from "./op541Dates";
 import { SITE_TYPES, siteTypeOf, showsSection, TRANSFILL_SECTIONS, TRANSFILL_LOCATIONS, transfillRosterUpdate } from "./transfill";
@@ -1435,7 +1436,7 @@ function wrongOp541FileMessage(wb, fileName, formName, itemCount) {
   return null;
 }
 
-async function writeTrendData(visitId, meta, locations, sections, states, comments, op541Sections, op541States, op541Comments, op541tSections, op541tStates, op541tComments, tabComments, personnel = {}, itemDates = {}) {
+async function writeTrendData(visitId, meta, locations, sections, states, comments, op541Sections, op541States, op541Comments, op541tSections, op541tStates, op541tComments, tabComments, personnel = {}, itemDates = {}, selfAuditFiles = {}) {
   try {
     // Remove any prior records for this visitId so re-saves don't duplicate
     const existing = loadTrendData().filter(r => r.visitId !== visitId);
@@ -1507,6 +1508,16 @@ async function writeTrendData(visitId, meta, locations, sections, states, commen
       visitId,
       finalizedAt: new Date().toISOString(),
       records,
+      // Location's own answers vs. this visit's. `records` only holds the
+      // specialist's No answers, so without this the comparison is lost. Kept
+      // out of `records` so Issue Trends counts don't change.
+      selfAudit: {
+        ...base,
+        forms: [
+          summarizeSelfAudit("OP 541", selfAuditFiles.op541, op541Sections, op541States, op541N),
+          summarizeSelfAudit("OP 541T", selfAuditFiles.op541t, op541tSections, op541tStates, op541tN),
+        ].filter(Boolean),
+      },
     });
   } catch (e) {
     console.error("writeTrendData error:", e);
@@ -4054,7 +4065,7 @@ function SurveyPrepApp() {
       const s = op541States[item.key];
       if (s === "yes") yes++; else if (s === "no") no++; else if (s === "na") na++; else pending++;
       if (s !== "na" && op541DateInfo(item).flagged) overdue++;
-      if (s && item.locAns && ((item.locAns === "Y" && s === "no") || (item.locAns === "N" && s === "yes"))) mismatch++;
+      if (isMismatch(item.locAns, s)) mismatch++;
     }));
     return { yes, no, na, pending, mismatch, overdue };
   }
@@ -4065,7 +4076,7 @@ function SurveyPrepApp() {
       const s = op541tStates[item.key];
       if (s === "yes") yes++; else if (s === "no") no++; else if (s === "na") na++; else pending++;
       if (s !== "na" && op541DateInfo(item).flagged) overdue++;
-      if (s && item.locAns && ((item.locAns === "Y" && s === "no") || (item.locAns === "N" && s === "yes"))) mismatch++;
+      if (isMismatch(item.locAns, s)) mismatch++;
     }));
     return { yes, no, na, pending, mismatch, overdue };
   }
@@ -4109,7 +4120,7 @@ function SurveyPrepApp() {
           text: item.text,
           comment: op541N[item.key],
           type: "no",
-          mismatch: item.locAns === "Y",
+          mismatch: mismatchNote(item.locAns),
           expiredForm: expiredForm("op541", item),
         }));
       const yes = sec.items.filter(item => op541States[item.key] === "yes").length;
@@ -4141,7 +4152,7 @@ function SurveyPrepApp() {
           text: item.text,
           comment: op541tN[item.key],
           type: "no",
-          mismatch: item.locAns === "Y",
+          mismatch: mismatchNote(item.locAns),
           expiredForm: expiredForm("op541t", item),
         }));
       const yes = sec.items.filter(item => op541tStates[item.key] === "yes").length;
@@ -4653,7 +4664,7 @@ function SurveyPrepApp() {
     }
     if (!window.confirm("Mark this visit as finalized? This will record it in your trend data.\n\nYou can re-finalize after making changes to update the trend entry.")) return;
     try {
-      await writeTrendData(currentVisitId, meta, locations, SECTIONS, states, comments, op541Sections, op541States, op541Comments, op541tSections, op541tStates, op541tComments, tabComments, { personnelSlots, personnelItems, personnelAnswers, personnelDates, personnelComments, jc427Slots, jc427Items, jc427Answers, jc427Dates, jc427Comments }, itemDates);
+      await writeTrendData(currentVisitId, meta, locations, SECTIONS, states, comments, op541Sections, op541States, op541Comments, op541tSections, op541tStates, op541tComments, tabComments, { personnelSlots, personnelItems, personnelAnswers, personnelDates, personnelComments, jc427Slots, jc427Items, jc427Answers, jc427Dates, jc427Comments }, itemDates, { op541: op541FileName, op541t: op541tFileName });
       await writeHandHygiene(buildVisitPayload(currentVisitId), SECTIONS, rosterByLawson).catch(err => console.warn("Hand hygiene sync failed", err));
       setVisitFinalized(true);
       alert("Visit finalized and recorded in trend data.");
@@ -4798,7 +4809,7 @@ function SurveyPrepApp() {
     op541Sections.forEach(sec => {
       const issues = sec.items.flatMap(item => {
         if (op541States[item.key] === "no")
-          return [{ text: item.text, comment: op541N[item.key] || "", mismatch: item.locAns === "Y", rowKey: `op541:${item.key}` }];
+          return [{ text: item.text, comment: op541N[item.key] || "", mismatch: mismatchNote(item.locAns), rowKey: `op541:${item.key}` }];
         return [];
       });
       if (issues.length > 0)
@@ -4809,7 +4820,7 @@ function SurveyPrepApp() {
     op541tSections.forEach(sec => {
       const issues = sec.items.flatMap(item => {
         if (op541tStates[item.key] === "no")
-          return [{ text: item.text, comment: op541tN[item.key] || "", mismatch: item.locAns === "Y", rowKey: `op541t:${item.key}` }];
+          return [{ text: item.text, comment: op541tN[item.key] || "", mismatch: mismatchNote(item.locAns), rowKey: `op541t:${item.key}` }];
         return [];
       });
       if (issues.length > 0)
@@ -4875,7 +4886,7 @@ function SurveyPrepApp() {
 
         const dataRows = issues.map((iss, idx) => {
           const r = idx + DATA_START_ROW;
-          const noteText = [iss.comment, iss.mismatch ? "⚠ Mismatch — location self-audit marked compliant" : ""]
+          const noteText = [iss.comment, iss.mismatch ? `⚠ ${iss.mismatch}` : ""]
             .filter(Boolean).join(" | ");
           return `<row r="${r}" spans="1:4">` +
             strCell(`A${r}`, iss.text, 5) +
@@ -6205,7 +6216,7 @@ function SurveyPrepApp() {
                           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                             {section.items.map(item => {
                               const s = op541States[item.key];
-                              const mismatch = s && item.locAns && ((item.locAns === "Y" && s === "no") || (item.locAns === "N" && s === "yes"));
+                              const mismatch = isMismatch(item.locAns, s);
                               return (
                                 <div key={item.key} style={{
                                   padding: "10px 12px", borderRadius: 6,
@@ -6377,7 +6388,7 @@ function SurveyPrepApp() {
                           <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                             {section.items.map(item => {
                               const s = op541tStates[item.key];
-                              const mismatch = s && item.locAns && ((item.locAns === "Y" && s === "no") || (item.locAns === "N" && s === "yes"));
+                              const mismatch = isMismatch(item.locAns, s);
                               return (
                                 <div key={item.key} style={{
                                   padding: "10px 12px", borderRadius: 6,
@@ -6771,7 +6782,7 @@ function SurveyPrepApp() {
                       <div key={j} style={{ padding: "8px 10px", marginBottom: 5, background: iss.mismatch ? "#fffde7" : "#fff8f8", borderLeft: `3px solid ${iss.mismatch ? "#f0a500" : "#e57373"}`, borderRadius: "0 4px 4px 0", fontSize: 13, pageBreakInside: "avoid" }}>
                         <div style={{ color: T.ink, lineHeight: 1.5 }}>• {iss.text}</div>
                         {iss.mismatch && (
-                          <div style={{ fontSize: 11, color: T.warning, marginTop: 3, fontWeight: 600 }}>⚠ Mismatch — location self-audit marked compliant</div>
+                          <div style={{ fontSize: 11, color: T.warning, marginTop: 3, fontWeight: 600 }}>⚠ {iss.mismatch}</div>
                         )}
                         {iss.expiredForm === "submitted" && (
                           <div style={{ fontSize: 11, color: T.success, marginTop: 3, fontWeight: 600 }}>✓ Expired Products Form submitted</div>

@@ -700,7 +700,7 @@ export default function FollowUpEmail({ signature, setSignature, findChecklist, 
               <><b>Older tracker format.</b> Section names are coming from the sheet tabs, which Excel truncates, so some may read oddly. Re-export the tracker to get the full names.</>)}
 
             {parsed.mismatches > 0 && note("warn",
-              <><b>{parsed.mismatches} finding{parsed.mismatches === 1 ? " was" : "s were"} marked compliant on the location's own self-audit but failed on your visit.</b>{" "}
+              <><b>{parsed.mismatches} finding{parsed.mismatches === 1 ? " was" : "s were"} marked compliant or N/A on the location's own self-audit but failed on your visit.</b>{" "}
                 This is not mentioned in the email — raise it directly if it matters.</>)}
           </>
         )}

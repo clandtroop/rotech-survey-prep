@@ -3,10 +3,11 @@ import { createPortal } from "react-dom";
 import * as XLSX from "xlsx";
 import { collection, doc, getDoc, onSnapshot, setDoc } from "firebase/firestore";
 import { db, auth } from "./firebase";
-import { T, BRAND, Icon, cardStyle } from "./theme";
+import { T, BRAND, Icon, cardStyle, btnOutline } from "./theme";
 import { loadTrendData, TREND_KEY, TRENDS_COLLECTION, toIsoDate, monthLabel, siteLabel } from "./trendData";
 import { summarizeComparison, rollupComparisons, isMissed, differencePlace, GAP_LABELS } from "./selfAudit";
 import SelfAuditView from "./SelfAuditView";
+import OnsiteUpload from "./OnsiteUpload";
 
 // ─── ISSUE TREND DASHBOARD ───────────────────────────────────────────────────
 // Company-wide view of every issue recorded on a finalized visit.
@@ -278,6 +279,7 @@ export default function TrendDashboard({ locations = [], isAdmin = false, savedV
   const [page, setPage] = useState(0);
 
   const [showExport, setShowExport] = useState(false);
+  const [showOnsite, setShowOnsite] = useState(false);
   const [printMode, setPrintMode] = useState(""); // "" | "summary" | "full"
   const exportRef = useRef(null);
 
@@ -335,7 +337,7 @@ export default function TrendDashboard({ locations = [], isAdmin = false, savedV
     allRecords.forEach(r => {
       if (m.has(r.visitId)) return;
       m.set(r.visitId, {
-        visitId: r.visitId, site: r.site,
+        visitId: r.visitId, site: r.site, lawson: String(r.lawson || ""),
         iso: r.iso, date: r.date, specialist: r.specialist, region: r.region, areaManager: r.areaManager,
       });
     });
@@ -754,11 +756,24 @@ export default function TrendDashboard({ locations = [], isAdmin = false, savedV
     </div>
   );
 
+  // On-site visits recorded in the Location Readiness app instead of here.
+  const onsiteButton = (
+    <button onClick={() => setShowOnsite(true)} style={{ ...btnOutline, display: "inline-flex", alignItems: "center", gap: 7 }}>
+      <Icon name="plus" size={15} /> Add on-site visits
+    </button>
+  );
+  const onsiteDialog = showOnsite && (
+    <OnsiteUpload rosterByLawson={rosterByLawson} specialists={options.specialists} onClose={() => setShowOnsite(false)}
+      visits={allVisits} />
+  );
+
   if (allVisits.length === 0) return (
     <div style={{ padding: "64px 24px", textAlign: "center", color: T.gray500 }}>
       <div style={{ fontSize: 38, marginBottom: 12 }}>📊</div>
       <div style={{ fontSize: 16, fontWeight: 600, color: T.gray700, marginBottom: 8 }}>No trend data yet</div>
       <div style={{ fontSize: 13 }}>Complete a visit and click “☑ Finalize Visit” to start tracking issue trends.</div>
+      <div style={{ marginTop: 16 }}>{onsiteButton}</div>
+      {onsiteDialog}
     </div>
   );
 
@@ -819,6 +834,8 @@ export default function TrendDashboard({ locations = [], isAdmin = false, savedV
               {fmt(allVisits.length)} finalized visit{allVisits.length === 1 ? "" : "s"} · {fmt(issuesAll.length)} issues recorded company-wide
             </div>
           </div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          {onsiteButton}
           <div ref={exportRef} style={{ position: "relative" }}>
             <button onClick={() => setShowExport(v => !v)} aria-haspopup="menu" aria-expanded={showExport}
               style={{
@@ -863,7 +880,9 @@ export default function TrendDashboard({ locations = [], isAdmin = false, savedV
               </div>
             )}
           </div>
+          </div>
         </div>
+        {onsiteDialog}
 
         {/* Filter row — one row, above everything it scopes */}
         <div style={{ ...cardStyle(), padding: "12px 14px", marginBottom: 16 }}>

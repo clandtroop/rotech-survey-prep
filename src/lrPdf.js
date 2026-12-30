@@ -149,7 +149,7 @@ export function parseLrReport(pages) {
   }
   const texts = lines.map(l => joinParts(l.parts));
   const other = texts.slice(0, 3).join(" ").match(/\b(OP 512|JC 427|OP 541T)\b/);
-  if (other) throw new LrPdfError(`This is the location's ${other[1]}, not an OP 541. Only the OP 541 is compared on this tab.`);
+  if (other) throw new LrPdfError(`This is the location's ${other[1]}, not an OP 541. Only the OP 541 can be used here.`);
   const first = texts.findIndex(t => SECTION.test(t));
   if (first < 0) {
     throw new LrPdfError("This doesn't look like an OP 541 from the Location Readiness app. No OP 541 questions were found in it.");
@@ -157,17 +157,28 @@ export function parseLrReport(pages) {
 
   // The header is a grid: each value sits under its label.
   const headCells = lines.slice(0, first).map(cells);
+  const headLabel = /^(submitted|status|region approval|final approval|accreditation specialist|reporting period|location \(|city \/ state|sections needing|visit|on-?site)/i;
   const under = label => {
     for (let i = 0; i < headCells.length - 1; i++) {
-      const cell = headCells[i].find(c => c.text === label);
-      if (cell) return headCells[i + 1].find(c => Math.abs(c.x - cell.x) < 5)?.text || "";
+      const cell = headCells[i].find(c => label.test(c.text));
+      const value = cell && headCells[i + 1].find(c => Math.abs(c.x - cell.x) < 5)?.text;
+      // An empty box leaves the next label underneath instead.
+      if (value && !(headLabel.test(value) && !/\d/.test(value))) return value;
     }
     return "";
   };
+  const dateIn = text => text.match(/\b\d{1,2}\/\d{1,2}\/\d{4}\b/)?.[0] || "";
   const info = {
     lawson: texts.slice(0, first).join(" ").match(/Lawson #\s*(\d+)/)?.[1] || "",
-    submitted: under("Submitted").match(/^\d{1,2}\/\d{1,2}\/\d{4}/)?.[0] || "",
-    rejected: /^rejected/i.test(under("Status")),
+    location: under(/^location \(/i),
+    city: under(/^city \/ state/i),
+    period: under(/^reporting period$/i),
+    submitted: dateIn(under(/^submitted$/i)),
+    rejected: /^rejected/i.test(under(/^status$/i)),
+    // Only on reports for a specialist's visit, if the app prints them.
+    visitDate: dateIn(under(/^(on-?site )?(visit date|date of (on-?site )?visit)$/i)),
+    specialist: under(/^(visited by|visit (completed|done) by|on-?site specialist)$/i).replace(/^.*\d{4} by /, "")
+      || under(/^accreditation specialist$/i),
     notes: "",
   };
 

@@ -15,8 +15,7 @@ import { op541DateItem } from "./op541Dates";
 import { SITE_TYPES, siteTypeOf, showsSection, TRANSFILL_SECTIONS, TRANSFILL_LOCATIONS, transfillRosterUpdate } from "./transfill";
 import { TRANSFILL_PERSONNEL_TEMPLATE_PATH, TRANSFILL_PERSONNEL_META, TRANSFILL_PERSONNEL_ITEMS, TRANSFILL_PERSONNEL_CAPACITY,
   transfillPersonnelOf, nextTransfillSlot, employeeNamesOn, addEmployeeNames, isPersonnelSheet } from "./transfillPersonnel";
-import { LrPdfError } from "./lrPdf";
-import { readLrReport } from "./readLrReport";
+import { parseLrReport, readPdfPages, LrPdfError } from "./lrPdf";
 import { parseOp541t, repairOp541tSections, op541tSheets, isVehicleSheetName } from "./op541t";
 import TrendDashboard from "./TrendDashboard";
 import ReadinessDashboard from "./ReadinessDashboard";
@@ -4201,7 +4200,16 @@ function SurveyPrepApp() {
   async function handleOp541PdfUpload(file) {
     const kept = "Nothing on this tab was changed.";
     try {
-      const { sections, vehicleInfo, info, unread } = await readLrReport(file);
+      const pdfjs = await importChunk(async () => {
+        // With its worker module already loaded, pdfjs runs on the page itself,
+        // so there's no separate worker file to go missing offline.
+        const [lib, worker] = await Promise.all([
+          import("pdfjs-dist/legacy/build/pdf.min.mjs"), import("pdfjs-dist/legacy/build/pdf.worker.min.mjs"),
+        ]);
+        globalThis.pdfjsWorker = worker;
+        return lib;
+      });
+      const { sections, vehicleInfo, info, unread } = parseLrReport(await readPdfPages(pdfjs, new Uint8Array(await file.arrayBuffer())));
 
       const visitLawson = String(meta.lawson || "").replace(/\D/g, "");
       if (visitLawson && info.lawson && visitLawson !== info.lawson

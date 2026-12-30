@@ -337,7 +337,7 @@ export default function TrendDashboard({ locations = [], isAdmin = false, savedV
     allRecords.forEach(r => {
       if (m.has(r.visitId)) return;
       m.set(r.visitId, {
-        visitId: r.visitId, site: r.site,
+        visitId: r.visitId, site: r.site, lawson: String(r.lawson || ""),
         iso: r.iso, date: r.date, specialist: r.specialist, region: r.region, areaManager: r.areaManager,
       });
     });
@@ -764,7 +764,7 @@ export default function TrendDashboard({ locations = [], isAdmin = false, savedV
   );
   const onsiteDialog = showOnsite && (
     <OnsiteUpload rosterByLawson={rosterByLawson} specialists={options.specialists} onClose={() => setShowOnsite(false)}
-      visits={allVisits.map(v => ({ ...v, compared: (cloudVisits.get(v.visitId)?.selfAudit?.forms || []).length > 0 }))} />
+      visits={allVisits} />
   );
 
   if (allVisits.length === 0) return (
